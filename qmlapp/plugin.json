@@ -21,7 +21,7 @@
     "sandbox": "normal",
     "start": "lazy",
     "timeoutMs": 3000,
-    "memoryMB": 2048,
+    "memoryMB": 8192,
     "idleExitSec": 0,
     "encoding": "utf-8"
   },

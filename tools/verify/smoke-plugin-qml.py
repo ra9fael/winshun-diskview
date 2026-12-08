@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -183,7 +184,7 @@ def main():
         assert any("Disk view opened" in n for n in notices_text), notices_text
         assert wait_window(process.pid, VIEWER_TITLE), "the viewer window did not appear"
 
-        # Open with a path: the window scans it and remembers it.
+        # A concrete path from the launcher is an explicit scan request.
         path_items = call("query", {"command": "disk", "text": str(scan), "queryId": 2})["items"]
         assert path_items[0]["data"]["path"] == str(scan)
         call("action", {"command": "disk", "action": "open",
@@ -193,14 +194,32 @@ def main():
             time.sleep(0.1)
         assert config.exists(), "the window did not remember the scanned path"
         assert saved().get("path") == str(scan), saved()
+        snapshots = data / "snapshots"
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if snapshots.exists() and list(snapshots.glob("*.db")):
+                break
+            time.sleep(0.1)
+        assert snapshots.exists() and list(snapshots.glob("*.db")), \
+            "a concrete path scan did not save a history snapshot"
+        snapshot = max(snapshots.glob("*.db"), key=lambda path: path.stat().st_mtime_ns)
+        with sqlite3.connect(f"file:{snapshot.as_posix()}?mode=ro", uri=True) as database:
+            saved_root = database.execute(
+                "SELECT value FROM meta WHERE key='root'").fetchone()[0]
+        assert os.path.normcase(os.path.normpath(saved_root)) == \
+            os.path.normcase(os.path.normpath(str(scan))), (saved_root, scan)
 
         # The launcher's empty query now carries the last target and the
         # settings entry, and neither of them scans by itself.
         items = call("query", {"command": "disk", "text": "", "queryId": 3})["items"]
         ids = [item["id"] for item in items]
         assert "disk.settings" in ids, ids
-        recent = next((item for item in items if item["id"] == "disk.recent"), None)
-        assert recent and recent["data"]["path"] == str(scan), items
+        assert "disk.recent" not in ids, ids
+        assert "disk.help" not in ids, ids
+        assert items[0]["id"] == "disk.open", items
+        assert items[1]["id"] == "disk.settings", items
+        assert all(item["id"].startswith("disk.drive.")
+                   for item in items[2:]), items
 
         # The host's card button: a settings window of its own, and no scan.
         call("showSettings")
@@ -220,7 +239,7 @@ def main():
         assert saved().get("folderMenuEnabled") is True, saved()
 
         # A folder from the result menu: the host hands over the exact path,
-        # and the scan receives it unchanged.
+        # and the window selects it without starting a scan.
         call("action", {"command": "disk", "action": "files", "trigger": "files",
                         "files": [str(menu)], "item": {}, "text": ""})
         deadline = time.monotonic() + 30.0
@@ -231,7 +250,7 @@ def main():
         assert saved().get("path") == str(menu), saved()
 
         # The switch hides the entry; a host that sends it anyway must not
-        # start a scan.
+        # change the current target.
         call("settingsChanged", {"settings": {"defaultView": "sunburst",
                                               "scanMode": "auto",
                                               "folderMenuEnabled": False}}, notify=True)

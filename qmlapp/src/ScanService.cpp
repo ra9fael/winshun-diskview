@@ -3,6 +3,9 @@
 #include "ScanSettings.h"
 
 #include <QMetaObject>
+#include <QDir>
+#include <QDateTime>
+#include <QStandardPaths>
 #include <QVariantList>
 
 #include <limits>
@@ -16,6 +19,14 @@
 #include <utility>
 
 namespace {
+
+QString snapshotRootKey(QString path)
+{
+    path = QDir::fromNativeSeparators(path.trimmed());
+    if (path.size() == 2 && path.at(1) == QLatin1Char(':'))
+        path += QLatin1Char('/');
+    return QDir::cleanPath(path).replace('/', '\\').toCaseFolded();
+}
 
 // The preview of a scan in progress is a full copy of the tree read so far.
 // WinShun caps this process's memory, so past a few hundred thousand nodes the
@@ -107,8 +118,13 @@ QString ScanService::fastScanFallbackText(bool elevated, const std::wstring& rea
     return QStringLiteral("当前 Win顺 未以管理员身份运行，无法读取 MFT：已改用普通遍历（以管理员身份运行 Win顺 并允许本插件的 elevated 权限后可用快扫）");
 }
 
-ScanService::ScanService(QObject* parent) : QObject(parent)
+ScanService::ScanService(QObject* parent) : QObject(parent), m_snapshotStore(QString())
 {
+    const QByteArray configured = qgetenv("WS_DATA_DIR");
+    const QString dataDir = configured.isEmpty()
+        ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        : QString::fromUtf8(configured);
+    m_snapshotStore = SnapshotStore(QDir(dataDir).filePath(QStringLiteral("snapshots")));
     // The token is fixed for the process's lifetime: the elevated runner's
     // plugins are born elevated, every other start stays ordinary.
     m_elevated = diskview::fastscan::processElevated();
@@ -121,6 +137,28 @@ ScanService::~ScanService()
     if (m_thread.joinable()) {
         m_thread.join();
     }
+}
+
+bool ScanService::loadLatestSnapshot(FlatTree* tree, SnapshotInfo* info, QString* error) const
+{
+    if (error) error->clear();
+    const QVector<SnapshotInfo> snapshots = m_snapshotStore.list(error);
+    if (snapshots.isEmpty()) return false;
+    return m_snapshotStore.load(snapshots.first().path, tree, info, error);
+}
+
+bool ScanService::loadSnapshotForRoot(const QString& root, FlatTree* tree, SnapshotInfo* info,
+                                      QString* error) const
+{
+    if (error) error->clear();
+    const QString wanted = snapshotRootKey(root);
+    const QVector<SnapshotInfo> snapshots = m_snapshotStore.list(error);
+    for (const SnapshotInfo& snapshot : snapshots) {
+        if (snapshotRootKey(snapshot.root) != wanted) continue;
+        if (m_snapshotStore.load(snapshot.path, tree, info, error)) return true;
+    }
+    if (error && error->isEmpty()) *error = QStringLiteral("没有该路径的扫描快照");
+    return false;
 }
 
 bool ScanService::start(const QString& path)
@@ -161,6 +199,9 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
     m_excludedItems = 0;
     m_fast = false;
     m_fallbackReason.clear();
+    m_snapshotPath.clear();
+    m_snapshotError.clear();
+    m_snapshotScannedAt.clear();
     m_skippedDirs = 0;
     m_skippedLinks = 0;
     m_unknownSizes = 0;
@@ -177,6 +218,7 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
         m_settings->save();
     }
     emit started(path);
+    emit snapshotChanged();
 
     // The settings are read here, on the GUI thread, and handed to the worker
     // as a value: the dialog may change them while the scan runs.
@@ -262,12 +304,13 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
                   wide, progress, m_cancel, fastTree, reason, options,
                   fastFiles, fastDirs, fastExcluded, fastOrphans, fastUnknown);
               switch (outcome) {
-              case diskview::fastscan::Outcome::Complete:
-                  // The fast scan produced the model's arrays directly: no
-                  // Node tree, no flatten step and no second scan.
-                  fastDone = true;
-                  ordinary = false;
-                  result.fast = true;
+               case diskview::fastscan::Outcome::Complete:
+                   // The fast scan produced the model's arrays directly: no
+                   // Node tree, no flatten step and no second scan.
+                   fastDone = true;
+                   ordinary = false;
+                   result.displayRoot = diskview::normalizePath(wide, nullptr);
+                   result.fast = true;
                   result.files = fastFiles;
                   result.dirs = fastDirs;
                   result.excludedItems = static_cast<quint32>(std::min<std::uint64_t>(fastExcluded, 0xFFFFFFFFu));
@@ -331,19 +374,34 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
           // One buffer, handed to the GUI thread by pointer. Capturing the
           // FlatTree by value would copy a multi-million-node tree into the
           // queued event while the worker still owns it.
-          auto treePtr = std::make_shared<FlatTree>();
-          if (!scanFailed) {
+           auto treePtr = std::make_shared<FlatTree>();
+           QString snapshotPath;
+           QString snapshotError;
+           const qint64 scannedAt = QDateTime::currentSecsSinceEpoch();
+           if (!scanFailed && !wasCancelled) {
               // The fast path already produced the model's arrays; only the
               // ordinary path still has a Node tree to flatten.
-              if (fastDone) *treePtr = std::move(fastTree);
-              else *treePtr = flatten(result.root);
+               if (fastDone) *treePtr = std::move(fastTree);
+               else *treePtr = flatten(result.root);
+               SnapshotWriteInfo snapshotInfo;
+               snapshotInfo.root = root;
+                snapshotInfo.scannedAt = scannedAt;
+               snapshotInfo.totalSize = treePtr->sizes.isEmpty() ? 0 : treePtr->sizes.first();
+               snapshotInfo.fileCount = files;
+               snapshotInfo.dirCount = dirs;
+               snapshotInfo.fastScan = fast;
+               for (const QVariant& issue : issues) {
+                   const QString skipped = issue.toMap().value(QStringLiteral("path")).toString();
+                   if (!skipped.isEmpty()) snapshotInfo.skippedPaths.append(skipped);
+               }
+               snapshotPath = m_snapshotStore.save(*treePtr, snapshotInfo, &snapshotError);
           }
           // The scanner's own tree is no longer needed: dropping it here halves
           // the peak, which matters under the host's memory cap.
           result = diskview::ScanResult {};
           QMetaObject::invokeMethod(
               this,
-              [this, treePtr, scanFailed, error, root, files, dirs, elapsed, wasCancelled, workers, excluded, fast,
+               [this, treePtr, snapshotPath, snapshotError, scannedAt, scanFailed, error, root, files, dirs, elapsed, wasCancelled, workers, excluded, fast,
                fallbackText, skippedDirs, skippedLinks, unknownSizes, orphanRecords, issues] {
                   m_running.store(false);
                   m_scanWorkers = workers;
@@ -355,6 +413,12 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
                   m_unknownSizes = unknownSizes;
                   m_orphanRecords = orphanRecords;
                   m_issues = issues;
+                  m_snapshotPath = snapshotPath;
+                   m_snapshotError = snapshotError;
+                   m_snapshotScannedAt = snapshotPath.isEmpty() ? QString()
+                       : QDateTime::fromSecsSinceEpoch(scannedAt).toString(Qt::ISODate);
+                  emit snapshotChanged();
+                  if (!snapshotPath.isEmpty()) emit snapshotSaved(snapshotPath);
                   if (scanFailed) {
                       m_errorText = error;
                       m_statusText = error;

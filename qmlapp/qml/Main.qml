@@ -19,7 +19,15 @@ ApplicationWindow {
     color: theme.window
     readonly property var themeTokens: theme
     readonly property var metrics: Metrics
-    property string committedPath: initialScanPath
+    property string scanTargetPath: initialScanPath
+    property string displayedRootPath: initialSnapshotRoot
+    property string displayedScanTime: initialSnapshotRestored ? initialSnapshotTime : ""
+    property bool restoredScanNeedsRefresh: false
+    property bool snapshotRestorePending: false
+    property string snapshotRestoreNotice: ""
+    readonly property bool scanResultStale: restoredScanNeedsRefresh
+        || (displayedRootPath.length > 0 && !samePath(scanTargetPath, displayedRootPath))
+        || (!fixtureOnly && displayedRootPath.length === 0 && scanTargetPath.length > 0)
     property bool acceptingSuggestion: false
     property int suggestionRequestId: 0
     property string notice: ""
@@ -62,7 +70,7 @@ ApplicationWindow {
     FileListModel { id: fileListModel; model: diskModel }
     DockState { id: dockState; objectName: "diskViewDockState" }
     Component.onCompleted: {
-        diskModel.loadFixture(fixtureSource)
+        if (fixtureOnly) diskModel.loadFixture(fixtureSource)
         // The file view remembers how it was left.
         diskModel.fuzzyMatch = scanSettings.fuzzyMatch
         fileListModel.fuzzyMatch = scanSettings.fuzzyMatch
@@ -497,24 +505,35 @@ ApplicationWindow {
     Connections {
         target: scanService
         function onStarted(path) {
-            window.committedPath = path
+            window.snapshotRestorePending = false
+            window.scanTargetPath = path
             pathField.text = path
             diskModel.clear()
         }
         function onPartialTree(tree) { diskModel.loadFlat(tree, true) }
         // The finished tree is handed to the model from C++ by move, so the
         // multi-million-node result is not copied through a QML signal.
-        function onCancelled() { diskModel.setPartial(true) }
-        function onFailed(message) { diskModel.setPartial(true) }
+        function onFinished() {
+            window.displayedRootPath = scanService.rootPath
+            window.displayedScanTime = scanService.snapshotScannedAt
+            window.restoredScanNeedsRefresh = scanService.snapshotError.length > 0
+            historyService.refresh()
+        }
+        function onCancelled() {
+            window.restoredScanNeedsRefresh = true
+            diskModel.setPartial(true)
+        }
+        function onFailed(message) {
+            window.restoredScanNeedsRefresh = true
+            diskModel.setPartial(true)
+        }
+        function onSnapshotSaved(path) { historyService.refresh() }
     }
 
     Connections {
         target: diskModel
         function onCurrentPathChanged() {
-            if (diskModel.currentPath.length > 0 && scanService.state !== "scanning") {
-                window.committedPath = diskModel.currentPath
-                pathField.text = diskModel.currentPath
-            }
+            // Browsing within the result does not change the next scan target.
         }
         function onSelectedChanged() {
             Qt.callLater(function() {
@@ -531,6 +550,7 @@ ApplicationWindow {
     ScanSettingsDialog { id: settingsDialog; objectName: "scanSettingsDialog" }
     ThemeSettingsDialog { id: themeDialog }
     ScanIssuesDialog { id: issuesDialog; objectName: "scanIssuesDialog" }
+    HistoryDialog { id: historyDialog; objectName: "historyDialog" }
 
     function targetPath() { return contextMenu.targetId.length ? diskModel.pathForNode(contextMenu.targetId) : contextMenu.targetPath }
     function targetAllowed() {
@@ -673,14 +693,48 @@ ApplicationWindow {
         return String(left || "").replace(/[\\\/]+$/, "").toLowerCase()
             === String(right || "").replace(/[\\\/]+$/, "").toLowerCase()
     }
+    function setScanTarget(path) {
+        const target = String(path || "").trim()
+        if (!target.length) return false
+        if (typeof appHost !== "undefined" && appHost !== null)
+            return appHost.setScanTarget(target)
+        return applyScanTarget(target)
+    }
+    function applyScanTarget(path) {
+        const target = String(path || "").trim()
+        if (!target.length) return false
+        window.scanTargetPath = target
+        pathField.text = target
+        pathSuggestions.rows = []
+        pathSuggestions.selectedIndex = -1
+        searchTimer.stop()
+        scanSettings.lastPath = target
+        scanSettings.save()
+        return true
+    }
+    function setRestoredSnapshot(rootPath, scannedAtText) {
+        window.displayedRootPath = rootPath
+        window.displayedScanTime = scannedAtText
+        window.restoredScanNeedsRefresh = false
+    }
+    function clearRestoredSnapshot() {
+        diskModel.clear()
+        window.displayedRootPath = ""
+        window.displayedScanTime = ""
+        window.restoredScanNeedsRefresh = window.scanTargetPath.length > 0
+    }
+    function startExplicitScan(path) {
+        const target = String(path || "").trim()
+        if (!target.length || scanService.state === "scanning") return false
+        if (!window.setScanTarget(target)) return false
+        return scanService.start(target)
+    }
     function startScanAfterDelete(rootPath) {
         const parent = parentPath(rootPath)
         if (!parent.length) return false
-        committedPath = parent
-        pathField.text = parent
-        pathSuggestions.rows = []
-        searchTimer.stop()
-        return scanService.start(parent)
+        window.setScanTarget(parent)
+        window.restoredScanNeedsRefresh = true
+        return true
     }
     function prepareFixtureVisualState(state) {
         if (state === "drives") {
@@ -770,7 +824,7 @@ ApplicationWindow {
         if (state === "suggestions") {
             pathField.text = ""
             pathField.forceActiveFocus()
-            pathSuggestions.rows = appHost.defaultPaths(committedPath)
+            pathSuggestions.rows = appHost.defaultPaths(scanTargetPath)
             pathSuggestions.selectedIndex = 0
             return
         }
@@ -801,12 +855,7 @@ ApplicationWindow {
     function acceptSuggestion(entry) {
         const target = entry.dir ? entry.path : entry.parent
         acceptingSuggestion = true
-        committedPath = target
-        pathField.text = target
-        pathSuggestions.rows = []
-        pathSuggestions.selectedIndex = -1
-        searchTimer.stop()
-        scanService.start(target)
+        window.setScanTarget(target)
         acceptingSuggestion = false
     }
 
@@ -829,7 +878,7 @@ ApplicationWindow {
             const removedRoot = samePath(deletedPath, scanService.rootPath)
             diskModel.removeNode(nodeId)
             if (removedRoot) {
-                window.notice = destructiveDialog.permanent ? "已永久删除，正在扫描上级目录" : "已移至回收站，正在扫描上级目录"
+                window.notice = destructiveDialog.permanent ? "已永久删除，请点击“扫描”刷新" : "已移至回收站，请点击“扫描”刷新"
                 window.startScanAfterDelete(deletedPath)
             } else {
                 window.notice = destructiveDialog.permanent ? "已永久删除" : "已移至回收站"
@@ -1126,7 +1175,7 @@ ApplicationWindow {
         sequence: "Ctrl+L"
         onActivated: { pathField.forceActiveFocus(); pathField.selectAll() }
     }
-    Shortcut { sequence: "F5"; onActivated: scanService.start(pathField.text.trim()) }
+    Shortcut { sequence: "F5"; onActivated: window.startExplicitScan(pathField.text.trim()) }
     Shortcut { sequence: "Alt+Left"; onActivated: diskModel.goBack() }
     Shortcut { sequence: "Alt+Right"; onActivated: diskModel.goForward() }
     Shortcut { sequence: "Esc"; onActivated: {
@@ -1157,6 +1206,7 @@ ApplicationWindow {
                 // the system folder picker. Enter in the field starts the scan.
                 ThemedComboBox {
                     id: driveBox
+                    objectName: "driveBox"
                     implicitHeight: 28
                     font.pixelSize: metrics.caption
                     model: appHost.drives()
@@ -1165,7 +1215,7 @@ ApplicationWindow {
                     ToolTip.text: "切换磁盘"
                     function sync() {
                         const drives = appHost.drives()
-                        const current = appHost.diskForPath(window.committedPath)
+                        const current = appHost.diskForPath(window.scanTargetPath)
                         for (let i = 0; i < drives.length; ++i) {
                             if (samePath(drives[i].path, current.path)) { currentIndex = i; return }
                         }
@@ -1176,13 +1226,11 @@ ApplicationWindow {
                     onActivated: function(index) {
                         const drive = appHost.drives()[index]
                         if (!drive) return
-                        pathField.text = drive.path
-                        window.committedPath = drive.path
-                        scanService.start(drive.path)
+                        window.setScanTarget(drive.path)
                     }
                     Connections {
                         target: window
-                        function onCommittedPathChanged() { driveBox.sync() }
+                        function onScanTargetPathChanged() { driveBox.sync() }
                     }
                     // The row carries the free-space detail next to the label,
                     // and the popup is as wide as the longest of those rows.
@@ -1244,12 +1292,13 @@ ApplicationWindow {
                 }
                 TextField {
                     id: pathField
+                    objectName: "pathField"
                     Layout.fillWidth: true
                     Layout.minimumWidth: 180
                     implicitHeight: 28
                     leftPadding: 9
                     rightPadding: 9
-                    text: initialScanPath
+                    text: scanTargetPath
                     placeholderText: "输入或选择要扫描的位置"
                     selectByMouse: true
                     onTextEdited: {
@@ -1261,7 +1310,7 @@ ApplicationWindow {
                     onActiveFocusChanged: {
                         if (!activeFocus && !window.acceptingSuggestion && scanService.state !== "scanning") {
                             searchTimer.stop()
-                            text = window.committedPath
+                            text = window.scanTargetPath
                             pathSuggestions.rows = []
                         }
                     }
@@ -1270,9 +1319,7 @@ ApplicationWindow {
                         if (pathSuggestions.selectedIndex >= 0 && pathSuggestions.selectedIndex < pathSuggestions.rows.length) {
                             window.acceptSuggestion(pathSuggestions.rows[pathSuggestions.selectedIndex])
                         } else if (text.trim().length > 0) {
-                            window.committedPath = text.trim()
-                            pathSuggestions.rows = []
-                            scanService.start(text.trim())
+                            window.startExplicitScan(text.trim())
                         }
                     }
                     Keys.onDownPressed: function(event) {
@@ -1297,7 +1344,7 @@ ApplicationWindow {
                     Keys.onEscapePressed: function(event) {
                         if (pathSuggestions.rows.length > 0) {
                             pathSuggestions.rows = []
-                            text = window.committedPath
+                            text = window.scanTargetPath
                             event.accepted = true
                         }
                     }
@@ -1327,8 +1374,7 @@ ApplicationWindow {
                     onClicked: {
                         const picked = appHost.chooseFolder(pathField.text)
                         if (picked.length > 0) {
-                            pathField.text = picked
-                            scanService.start(picked)
+                            window.setScanTarget(picked)
                         }
                     }
                     contentItem: Glyph { iconName: "folder-open"; size: 16; color: theme.text }
@@ -1341,10 +1387,12 @@ ApplicationWindow {
                 }
                 ThemedButton {
                     iconName: "arrow-clockwise"
-                    text: (scanService.state === "done" || scanService.state === "cancelled") ? "重新扫描" : "扫描"
+                    text: window.scanResultStale ? "扫描此路径" : ((scanService.state === "done" || scanService.state === "cancelled") ? "重新扫描" : "扫描")
+                    primary: window.scanResultStale
                     Layout.minimumWidth: 88
-                    enabled: pathField.text.trim().length > 0 && scanService.state !== "scanning"
-                    onClicked: scanService.start(pathField.text.trim())
+                    enabled: window.scanTargetPath.trim().length > 0
+                             && scanService.state !== "scanning" && !window.snapshotRestorePending
+                    onClicked: window.startExplicitScan(window.scanTargetPath)
                 }
                 ThemedButton {
                     iconName: scanService.paused ? "play" : "pause"
@@ -1369,6 +1417,12 @@ ApplicationWindow {
                     visible: scanService.skippedDirs > 0 || scanService.skippedLinks > 0
                           || scanService.unknownSizes > 0 || scanService.fallbackReason.length > 0
                     onClicked: issuesDialog.open()
+                }
+                ThemedButton {
+                    iconName: "clock-counter-clockwise"
+                    text: "扫描历史"
+                    Layout.minimumWidth: 88
+                    onClicked: historyDialog.open()
                 }
                 ThemedButton {
                     iconName: "gear"
@@ -2603,13 +2657,20 @@ ApplicationWindow {
                 Label {
                     Layout.fillWidth: true
                     text: diskModel.loadError.length ? diskModel.loadError
-                          : scanService.state === "error" ? "扫描失败：" + scanService.errorText
-                          : scanService.paused ? "扫描已暂停 · 点「继续」让它接着扫"
+                           : window.snapshotRestorePending ? "正在加载该路径的历史…"
+                           : window.snapshotRestoreNotice.length > 0 ? window.snapshotRestoreNotice
+                           : scanService.snapshotError.length > 0 ? "扫描完成，但历史保存失败：" + scanService.snapshotError
+                           : scanService.state === "error" ? "扫描失败：" + scanService.errorText
+                          : scanService.state === "scanning" ? (scanService.paused ? "扫描已暂停 · 点「继续」让它接着扫"
+                                                           : scanService.statusText)
                           : diskModel.partial ? "部分结果 · 扫描未完成，数据仍在变化"
+                          : window.displayedScanTime.length > 0 && samePath(window.scanTargetPath, window.displayedRootPath)
+                                ? "上次扫描：" + window.displayedScanTime
+                           : window.scanResultStale ? "该路径没有扫描历史，请点击扫描"
                           : scanService.skippedDirs > 0 ? "扫描完成 · " + scanService.skippedDirs + " 个目录无法读取"
                            : (scanService.fast ? "MFT 快扫" : "普通遍历") + " · " + scanService.statusText
-                    color: diskModel.loadError.length || scanService.state === "error" ? theme.error
-                          : scanService.paused || diskModel.partial || scanService.skippedDirs > 0 ? theme.warn : theme.textMuted
+                     color: diskModel.loadError.length || scanService.state === "error" || scanService.snapshotError.length > 0 ? theme.error
+                            : window.snapshotRestorePending || window.scanResultStale || scanService.paused || diskModel.partial || scanService.skippedDirs > 0 ? theme.warn : theme.textMuted
                     font.pixelSize: metrics.small
                     elide: Text.ElideRight
                 }

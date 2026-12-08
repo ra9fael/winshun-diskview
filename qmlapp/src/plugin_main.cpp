@@ -121,12 +121,27 @@ private:
     winshun::Plugin* m_plugin;
 };
 
-// One row per fixed drive, then the last target when there is one, the row
-// that opens the window and the settings entry; the same shape the native
-// plugin answers with, so the launcher looks unchanged.
-winshun::Items emptyItems(bool zh, const std::wstring& lastPath, bool folderMenuOn)
+// The launcher shows the window action first, followed by settings and fixed
+// drives. A drive action is explicit: selecting it opens the window and starts
+// a new scan for that drive.
+winshun::Items emptyItems(bool zh)
 {
     winshun::Items items;
+    winshun::Item open("disk.open", tr(zh, "打开磁盘透视", "Open Disk View"),
+                       tr(zh, "Enter 打开窗口", "Enter opens the window"));
+    open.withIcon("color:#0F766E")
+        .withScore(200)
+        .withData(winshun::Json(winshun::Json::Object{{"kind", "open"}, {"path", ""}}));
+    items.push_back(std::move(open));
+
+    winshun::Item settings("disk.settings", tr(zh, "磁盘透视设置", "Disk view settings"),
+                           tr(zh, "扫描方式、默认视图、排除路径与高级参数",
+                              "Scan mode, default view, exclusions and advanced parameters"));
+    settings.withIcon("color:#185FA5")
+        .withScore(190)
+        .withData(winshun::Json(winshun::Json::Object{{"kind", "settings"}}));
+    items.push_back(std::move(settings));
+
     int score = 100;
     for (const diskview::Drive& d : diskview::listFixedDrives()) {
         const std::string used = winshun::utf8(winshun::wide(diskview::formatBytes(d.used(), zh)));
@@ -138,70 +153,21 @@ winshun::Items emptyItems(bool zh, const std::wstring& lastPath, bool folderMenu
                            used + tr(zh, " 已用 · ", " used · ") + total
                                + tr(zh, " 总容量 · ", " total · ") + std::to_string(percent) + tr(zh, "%", "%"));
         item.withIcon("color:#0F766E")
-            .withScore(score--)
-            .withData(winshun::Json(winshun::Json::Object{{"kind", "open"}, {"path", letter + "\\"}}));
+             .withScore(score--)
+             .withData(winshun::Json(winshun::Json::Object{{"kind", "scan"}, {"path", letter + "\\"}}));
         items.push_back(std::move(item));
     }
-
-    std::string subtitle = tr(zh, "Enter 打开窗口 · 输入 disk <路径> 可直接开始扫描，如 disk D:\\工作",
-                              "Enter opens the window · type disk <path> to scan right away, e.g. disk D:\\work");
-    if (folderMenuOn) {
-        subtitle += tr(zh, " · 文件夹右键可直接分析", " · a folder's menu analyzes it");
-    }
-    winshun::Item open("disk.open", tr(zh, "打开磁盘透视", "Open Disk View"), subtitle);
-    open.withIcon("color:#0F766E")
-        .withScore(50)
-        .withData(winshun::Json(winshun::Json::Object{{"kind", "open"}, {"path", ""}}));
-    items.push_back(std::move(open));
-
-    if (!lastPath.empty()) {
-        const std::string last = winshun::utf8(lastPath);
-        winshun::Item recent("disk.recent",
-                             tr(zh, "上次扫描 · ", "Last scan · ") + last,
-                             tr(zh, "Enter 打开窗口并重新扫描这个路径", "Enter opens the window and scans this path again"));
-        recent.withIcon("color:#0F766E")
-            .withScore(60)
-            .withData(winshun::Json(winshun::Json::Object{{"kind", "open"}, {"path", last}}));
-        items.push_back(std::move(recent));
-    }
-
-    winshun::Item settings("disk.settings", tr(zh, "磁盘透视设置", "Disk view settings"),
-                           tr(zh, "扫描方式、默认视图、排除路径与高级参数",
-                              "Scan mode, default view, exclusions and advanced parameters"));
-    settings.withIcon("color:#185FA5")
-        .withScore(40)
-        .withData(winshun::Json(winshun::Json::Object{{"kind", "settings"}}));
-    items.push_back(std::move(settings));
-
-    const std::string usage = "disk C:\\";
-    winshun::Item help("disk.help", usage,
-                       tr(zh, "回车把示例填入输入框 · 窗口里改路径、按 F5 随时重扫",
-                          "Enter fills the example · change the path in the window and press F5 to rescan"));
-    help.invalid()
-        .withIcon("color:#185FA5")
-        .withScore(90)
-        .withCopy(usage)
-        .withAutocomplete(usage)
-        .withPreview(usage + "\n\n"
-                     + tr(zh, "方块图与圆盘共用同一份扫描数据。图表：滚轮缩放、拖动平移，双击文件夹进入该目录，"
-                              "双击圆心返回上级；文件树：单击选中，双击进入，小三角就地展开。"
-                              "顶部面包屑和退格键返回上级。",
-                              "The treemap and the sunburst share one scan. Chart: wheel zooms, drag pans, "
-                              "double-click a folder to enter it, double-click the centre hole to go up. "
-                              "Tree: click selects, double-click enters, the small triangle expands in place. "
-                              "The breadcrumb and Backspace go up."));
-    items.push_back(std::move(help));
     return items;
 }
 
 winshun::Items pathItems(const std::string& text, bool zh)
 {
     winshun::Items items;
-    winshun::Item item("disk.open", tr(zh, "打开磁盘透视 · ", "Open Disk View · ") + text,
-                       tr(zh, "Enter 打开窗口并扫描此路径", "Enter opens the window and scans this path"));
+    winshun::Item item("disk.scan", tr(zh, "扫描此路径 · ", "Scan this path · ") + text,
+                       tr(zh, "Enter 打开窗口并开始扫描", "Enter opens the window and starts scanning"));
     item.withIcon("color:#0F766E")
-        .withScore(100)
-        .withData(winshun::Json(winshun::Json::Object{{"kind", "open"}, {"path", text}}));
+        .withScore(150)
+        .withData(winshun::Json(winshun::Json::Object{{"kind", "scan"}, {"path", text}}));
     items.push_back(std::move(item));
     return items;
 }
@@ -218,12 +184,9 @@ bool openWindowOnGui(const WindowRequest& request, QString* error)
     if (g_host && g_window) {
         // Already open: retarget the existing window instead of stacking
         // another one, which is what the host expects from "open" again.
-        if (!request.path.isEmpty()) {
-            auto* service = g_host->scanner();
-            if (!service || !service->start(request.path)) {
-                *error = QStringLiteral("a scan is already running");
-                return false;
-            }
+        if (!request.path.isEmpty() && !g_host->setScanTarget(request.path)) {
+            *error = QStringLiteral("the scan target could not be selected");
+            return false;
         }
         if (auto* window = qobject_cast<QQuickWindow*>(g_window)) {
             window->show();
@@ -276,13 +239,12 @@ bool openWindowOnGui(const WindowRequest& request, QString* error)
     rootWindow->show();
     rootWindow->raise();
     rootWindow->requestActivate();
-    // The host asked for this path: start reading it now, the way the
-    // standalone launcher does with --scan.
-    if (!request.path.isEmpty()) {
-        QString scanError;
-        if (!host->startScan(request.path, &scanError)) {
-            std::fprintf(stderr, "diskview-qml: scan did not start: %s\n", qUtf8Printable(scanError));
-        }
+    // The host asked for this path: select it in the address bar. Scanning is
+    // an explicit action in the window because opening a plugin must be cheap.
+    if (!request.path.isEmpty() && !host->setScanTarget(request.path)) {
+        *error = QStringLiteral("the scan target could not be selected");
+        rootWindow->close();
+        return false;
     }
     return true;
 }
@@ -422,18 +384,9 @@ public:
     {
         const bool zh = chinese();
         const std::string text = winshun::trim(q.text);
-        if (text == "help" || text == "?" || text == "帮助") return emptyItems(zh, {}, folderMenuEnabled());
+        if (text == "help" || text == "?" || text == "帮助") return emptyItems(zh);
         if (text.empty()) {
-            // The settings file lives in the host's data directory; reading it
-            // needs the directory the host named at initialize.
-            std::wstring last;
-            if (!dataDir().empty()) {
-                qputenv("WS_DATA_DIR", QByteArray::fromStdString(dataDir()));
-                ScanSettings settings;
-                settings.load();
-                last = settings.lastPath().toStdWString();
-            }
-            return emptyItems(zh, last, folderMenuEnabled());
+            return emptyItems(zh);
         }
         return pathItems(text, zh);
     }
@@ -454,6 +407,25 @@ public:
         const std::string path = data["path"].isString() ? data["path"].toString() : winshun::trim(a.text);
 
         QString error;
+        if (kind == "scan") {
+            const QString scanPath = fromUtf8(path);
+            if (!onGui([&scanPath](QString* inner) {
+                    WindowRequest request {scanPath};
+                    if (!openWindowOnGui(request, inner)) return false;
+                    if (!g_host || !g_host->scanner() || !g_host->scanner()->start(scanPath)) {
+                        *inner = QStringLiteral("the scan did not start");
+                        return false;
+                    }
+                    return true;
+                }, &error)) {
+                winshun::debug("ra9fael.diskview.qml: scan window failed: " + error.toStdString());
+                return {winshun::effect::notify(tr(zh, "无法打开磁盘透视窗口：", "Could not open the disk view window: ")
+                                                + error.toStdString()),
+                        winshun::effect::hide()};
+            }
+            return {winshun::effect::notify(tr(zh, "正在扫描 ", "Scanning ") + path),
+                    winshun::effect::hide()};
+        }
         if (!openViewer(fromUtf8(path), &error)) {
             winshun::debug("ra9fael.diskview.qml: window failed: " + error.toStdString());
             return {winshun::effect::notify(tr(zh, "无法打开磁盘透视窗口：", "Could not open the disk view window: ")

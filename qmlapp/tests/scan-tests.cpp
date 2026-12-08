@@ -4,12 +4,14 @@
 
 #include "ScanService.h"
 #include "ScanSettings.h"
+#include "SnapshotStore.h"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
 #include <QTimer>
+#include <QTemporaryDir>
 
 #include "scan.h"
 // The in-process fast scan: declared after scan.h, which pulls windows.h.
@@ -121,6 +123,86 @@ void testServiceResumes()
     check(service.state() == QStringLiteral("done"), "the service reports the finished scan");
     check(service.fileCount() == 3, "the result holds the three files");
     check(service.dirCount() == 3, "the result holds the three directories");
+    check(service.snapshotPath().endsWith(QStringLiteral(".db")),
+          "the completed scan publishes a snapshot path");
+    check(service.snapshotError().isEmpty(), "the completed scan saves without a snapshot error");
+    SnapshotStore store(QFileInfo(service.snapshotPath()).absolutePath());
+    SnapshotInfo info;
+    QString snapshotError;
+    check(store.readInfo(service.snapshotPath(), &info, &snapshotError),
+          "the scan snapshot can be reopened");
+    check(snapshotError.isEmpty() && info.root == service.rootPath(),
+          "the scan snapshot keeps the scanned root");
+    const std::unique_ptr<SnapshotReader> reader = store.open(service.snapshotPath(), &snapshotError);
+    check(reader != nullptr && snapshotError.isEmpty(), "the scan snapshot exposes its entries");
+    if (reader) {
+        const QVector<SnapshotEntry> entries = reader->allEntries(&snapshotError);
+        check(snapshotError.isEmpty() && entries.size() == 7,
+              "the scan snapshot contains the root and all scanned nodes");
+    }
+}
+
+void testFastTreeSnapshotRoot()
+{
+    diskview::fastscan::Nodes nodes;
+    nodes.record.push_back(42);
+    nodes.parent.push_back(static_cast<qint32>(ws::ntfs::kRootRecord));
+    nodes.logical.push_back(10);
+    nodes.modified.push_back(0);
+    nodes.attributes.push_back(FILE_ATTRIBUTE_ARCHIVE);
+    nodes.flags.push_back(0);
+    nodes.nameEnd.push_back(5);
+    nodes.chars = {QChar('f'), QChar('i'), QChar('l'), QChar('e'), QChar('.')};
+    FlatTree tree;
+    std::uint64_t excluded = 0, orphaned = 0, unknown = 0;
+    const auto outcome = diskview::fastscan::buildFlat(
+        nodes, 4096, L"C:\\", {}, tree, excluded, orphaned, unknown);
+    check(outcome == diskview::fastscan::Outcome::Complete && !tree.isEmpty(),
+          "the fast scan builds a tree that can be persisted");
+    SnapshotWriteInfo info;
+    info.root = QStringLiteral("C:\\");
+    info.scannedAt = 1;
+    SnapshotStore store(QDir(qgetenv("WS_DATA_DIR")).filePath(QStringLiteral("snapshots")));
+    QString error;
+    check(!store.save(tree, info, &error).isEmpty() && error.isEmpty(),
+          "the fast scan tree saves a history snapshot");
+}
+
+void testSnapshotRootMatching()
+{
+    SnapshotStore store(QDir(qgetenv("WS_DATA_DIR")).filePath(QStringLiteral("snapshots")));
+    FlatTree tree;
+    tree.names.append(QStringLiteral("C:\\"));
+    tree.names.append(QStringLiteral("c.txt"));
+    tree.parents = {-1, 0};
+    tree.sizes = {10, 10};
+    tree.allocs = {10, 10};
+    tree.modified = {1, 1};
+    tree.attributes = {0x10, 0x20};
+    tree.fileCounts = {1, 1};
+    tree.dirCounts = {0, 0};
+    tree.flags = {1, 0};
+
+    SnapshotWriteInfo info;
+    QString error;
+    info.root = QStringLiteral("C:\\");
+    info.scannedAt = 1;
+    check(!store.save(tree, info, &error).isEmpty() && error.isEmpty(),
+          "the C drive snapshot is written");
+    info.root = QStringLiteral("D:\\");
+    check(!store.save(tree, info, &error).isEmpty() && error.isEmpty(),
+          "the D drive snapshot is written");
+
+    ScanService service;
+    FlatTree restored;
+    SnapshotInfo restoredInfo;
+    check(service.loadSnapshotForRoot(QStringLiteral("C:"), &restored, &restoredInfo, &error)
+              && restoredInfo.root == QStringLiteral("C:\\"),
+          "a bare C drive target restores its snapshot");
+    restored = {};
+    check(service.loadSnapshotForRoot(QStringLiteral("D:"), &restored, &restoredInfo, &error)
+              && restoredInfo.root == QStringLiteral("D:\\"),
+          "a bare D drive target restores its snapshot");
 }
 
 // A directory that cannot be opened is reported, not passed over quietly.
@@ -310,8 +392,14 @@ void testFlatBuild()
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
+    QTemporaryDir snapshotData;
+    check(snapshotData.isValid(), "the snapshot test directory is available");
+    if (!snapshotData.isValid()) return 1;
+    qputenv("WS_DATA_DIR", snapshotData.path().toUtf8());
     testHeldScanReadsNothing();
     testServiceResumes();
+    testFastTreeSnapshotRoot();
+    testSnapshotRootMatching();
     testUnreadableDirectoryIsReported();
     testFastScanFallback();
     testFlatBuild();

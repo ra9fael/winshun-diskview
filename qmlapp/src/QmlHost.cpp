@@ -4,11 +4,13 @@
 #include "DiskViewModel.h"
 #include "DockState.h"
 #include "ScanService.h"
+#include "HistoryService.h"
 #include "ScanSettings.h"
 #include "ThemeBridge.h"
 #include "Phosphor.h"
 
 #include <QClipboard>
+#include <QDateTime>
 #include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,12 +19,15 @@
 #include <QStorageInfo>
 #include <QRegularExpression>
 #include <QDirIterator>
+#include <QPointer>
 #include <QTimer>
 #include <QThread>
 #include <QUrl>
 #include <QDir>
 #include <QFileInfo>
 #include <QStorageInfo>
+
+#include <utility>
 
 #include <wrl/client.h>
 #include <wrl/implements.h>
@@ -209,6 +214,16 @@ bool runDeleteOperation(const QString& path, bool permanent, QString* error)
 
 QmlHost::QmlHost(Options options, QObject* parent) : QObject(parent), m_options(std::move(options)) {}
 
+QmlHost::~QmlHost()
+{
+    if (m_snapshotRestoreCancel) m_snapshotRestoreCancel->store(true);
+    if (m_snapshotRestoreThread) {
+        m_snapshotRestoreThread->wait();
+        delete m_snapshotRestoreThread;
+        m_snapshotRestoreThread = nullptr;
+    }
+}
+
 bool QmlHost::load(QString* error)
 {
     // The host's own QtQuick modules, when the app is a plugin on WinShun's Qt
@@ -219,6 +234,7 @@ bool QmlHost::load(QString* error)
     }
     m_engine.rootContext()->setContextProperty("fixtureSource",
                                                m_options.fixture.isEmpty() ? QString::fromLatin1(kBuiltInFixture) : m_options.fixture);
+    m_engine.rootContext()->setContextProperty("fixtureOnly", m_options.fixtureOnly);
 
     // The scanner is a plain object owned by the host and handed to the QML as
     // a context property: the same instance drives the window and the command
@@ -234,10 +250,21 @@ bool QmlHost::load(QString* error)
     // view the settings hold, which in plugin mode is the host's choice.
     m_options.viewMode = m_options.viewModeSet ? m_options.viewMode : m_scanSettings->defaultView();
     m_engine.rootContext()->setContextProperty("diskViewMode", m_options.viewMode);
+    QString initialPath = m_options.scanPath.isEmpty() ? m_scanSettings->lastPath() : m_options.scanPath;
     if (!m_options.settingsOnly) {
         m_scanService = new ScanService(this);
         m_scanService->setSettings(m_scanSettings);
         m_engine.rootContext()->setContextProperty("scanService", m_scanService);
+        connect(m_scanService, &ScanService::started, this, [this] {
+            ++m_snapshotRestoreRequest;
+            m_pendingSnapshotTarget = QString();
+            if (m_snapshotRestoreCancel) m_snapshotRestoreCancel->store(true);
+        });
+        m_historyService = new HistoryService(m_scanService->snapshotStoreDirectory(), this);
+        m_engine.rootContext()->setContextProperty("historyService", m_historyService);
+        // Snapshot restoration starts after the window is visible. Loading a
+        // full-volume snapshot here would block startup and temporarily hold
+        // the startup tree together with the QML model.
     }
     // The settings the host owns are edited here and sent back through it; a
     // standalone run has no one to send them to and keeps them in the file.
@@ -258,9 +285,10 @@ bool QmlHost::load(QString* error)
     if (m_scanSettings->appearanceMode() != 0)
         m_theme->setLocalMode(m_scanSettings->appearanceMode());
     // A path given on the command line wins over the remembered one.
-    m_engine.rootContext()->setContextProperty(
-        "initialScanPath",
-        m_options.scanPath.isEmpty() ? m_scanSettings->lastPath() : m_options.scanPath);
+    m_engine.rootContext()->setContextProperty("initialScanPath", initialPath);
+    m_engine.rootContext()->setContextProperty("initialSnapshotRoot", QString());
+    m_engine.rootContext()->setContextProperty("initialSnapshotRestored", false);
+    m_engine.rootContext()->setContextProperty("initialSnapshotTime", QString());
 
     // The engine only says why a load failed through this signal.
     connect(&m_engine, &QQmlApplicationEngine::warnings, this, [this](const QList<QQmlError>& warnings) {
@@ -334,6 +362,16 @@ bool QmlHost::load(QString* error)
                     }
                 });
             }
+            connect(m_scanService, &ScanService::snapshotSaved, this, [this] {
+                if (m_historyService) m_historyService->refresh();
+            });
+            connect(m_scanService, &ScanService::finished, this, [this] {
+                if (m_historyService) m_historyService->refresh();
+            });
+            connect(m_scanService, &ScanService::snapshotChanged, this, [this] {
+                if (m_historyService && !m_scanService->snapshotError().isEmpty())
+                    m_historyService->refresh();
+            });
         }
         // --maximize drives the same pane action as its dock title-bar button.
         if (!m_options.maximizeOnStart.isEmpty()) {
@@ -348,6 +386,142 @@ bool QmlHost::load(QString* error)
                 if (auto* apply = window->findChild<QObject*>(QStringLiteral("applySettings")))
                     QMetaObject::invokeMethod(apply, "clicked");
             });
+        }
+        if (!m_options.fixtureOnly && m_options.scanPath.isEmpty()) {
+            QTimer::singleShot(0, window, [this, initialPath] {
+                if (initialPath.isEmpty()) {
+                    if (auto* root = this->window()) root->setProperty("snapshotRestorePending", true);
+                    ++m_snapshotRestoreRequest;
+                    startSnapshotRestore({});
+                } else {
+                    setScanTarget(initialPath);
+                }
+            });
+        }
+    }
+    return true;
+}
+
+void QmlHost::startSnapshotRestore(const QString& target)
+{
+    if (m_snapshotRestoreThread) return;
+    if (m_pendingSnapshotTarget == target) m_pendingSnapshotTarget = QString();
+    auto* root = window();
+    if (!root || !m_scanService) return;
+
+    const quint64 request = m_snapshotRestoreRequest;
+    const QString directory = m_scanService->snapshotStoreDirectory();
+    const auto cancel = std::make_shared<std::atomic_bool>(false);
+    m_snapshotRestoreCancel = cancel;
+    QPointer<QmlHost> self(this);
+    QThread* thread = QThread::create([self, target, directory, request, cancel] {
+        constexpr qint64 kMaximumRestoredEntries = 6000000;
+        auto tree = std::make_shared<FlatTree>();
+        SnapshotInfo info;
+        QString error;
+        QString restoreNotice;
+        bool loaded = false;
+        try {
+            SnapshotStore store(directory);
+            QString wanted = QDir::fromNativeSeparators(target.trimmed());
+            if (wanted.size() == 2 && wanted.at(1) == QLatin1Char(':')) wanted += QLatin1Char('/');
+            wanted = QDir::cleanPath(wanted).replace('/', '\\').toCaseFolded();
+            const QVector<SnapshotInfo> snapshots = store.list(&error);
+            for (const SnapshotInfo& snapshot : snapshots) {
+                if (cancel->load()) return;
+                QString root = QDir::fromNativeSeparators(snapshot.root.trimmed());
+                if (root.size() == 2 && root.at(1) == QLatin1Char(':')) root += QLatin1Char('/');
+                root = QDir::cleanPath(root).replace('/', '\\').toCaseFolded();
+                if (target.isEmpty() || root == wanted) {
+                    qint64 entryCount = 0;
+                    loaded = store.load(snapshot.path, tree.get(), &info, &error,
+                                        [cancel] { return cancel->load(); },
+                                        kMaximumRestoredEntries, &entryCount);
+                    if (!loaded && entryCount > kMaximumRestoredEntries) {
+                        restoreNotice = QStringLiteral("历史快照包含 %1 个项目，超过 %2 项的恢复上限；为避免内存耗尽，已跳过恢复。请扫描较小的目录。")
+                                            .arg(entryCount).arg(kMaximumRestoredEntries);
+                    }
+                    break;
+                }
+            }
+            if (!loaded && error.isEmpty()) error = QStringLiteral("没有该路径的扫描快照");
+        } catch (const std::exception& exception) {
+            error = QString::fromUtf8(exception.what());
+        } catch (...) {
+            error = QStringLiteral("读取历史快照时发生未知错误");
+        }
+        if (!self || cancel->load()) return;
+        QMetaObject::invokeMethod(self.data(), [self, target, request, tree, info, loaded, restoreNotice] {
+            if (!self || self->m_snapshotRestoreRequest != request) return;
+            auto* root = self->window();
+            if (!root) return;
+            root->setProperty("snapshotRestorePending", false);
+            root->setProperty("snapshotRestoreNotice", restoreNotice);
+            if (loaded) {
+                if (target.isEmpty()) {
+                    root->setProperty("scanTargetPath", info.root);
+                    if (auto* pathField = root->findChild<QObject*>(QStringLiteral("pathField")))
+                        pathField->setProperty("text", info.root);
+                    if (self->m_scanSettings) {
+                        self->m_scanSettings->setLastPath(info.root);
+                        self->m_scanSettings->save();
+                    }
+                }
+                if (auto* model = root->findChild<DiskViewModel*>(QStringLiteral("diskModel")))
+                    model->loadFlat(std::move(*tree), false);
+                root->setProperty("displayedRootPath", info.root);
+                root->setProperty("displayedScanTime",
+                                  QDateTime::fromSecsSinceEpoch(info.scannedAt).toString(Qt::ISODate));
+                root->setProperty("restoredScanNeedsRefresh", false);
+            } else {
+                if (auto* model = root->findChild<DiskViewModel*>(QStringLiteral("diskModel"))) model->clear();
+                root->setProperty("displayedRootPath", QString());
+                root->setProperty("displayedScanTime", QString());
+                root->setProperty("restoredScanNeedsRefresh", !target.isEmpty());
+            }
+        }, Qt::QueuedConnection);
+    });
+    m_snapshotRestoreThread = thread;
+    connect(thread, &QThread::finished, this, [this, thread] {
+        if (m_snapshotRestoreThread != thread) return;
+        m_snapshotRestoreThread = nullptr;
+        m_snapshotRestoreCancel.reset();
+        thread->deleteLater();
+        const QString next = std::exchange(m_pendingSnapshotTarget, QString());
+        if (!next.isNull() && m_scanService && !m_scanService->isRunning()) {
+            const QString target = next;
+            QTimer::singleShot(0, this, [this, target] { startSnapshotRestore(target); });
+        }
+    });
+    thread->start();
+}
+
+bool QmlHost::setScanTarget(const QString& path)
+{
+    const QString target = path.trimmed();
+    if (target.isEmpty() || !m_scanSettings) return false;
+    m_scanSettings->setLastPath(target);
+    auto* root = window();
+    if (!root) return false;
+    root->setProperty("scanTargetPath", target);
+    if (auto* pathField = root->findChild<QObject*>(QStringLiteral("pathField")))
+        pathField->setProperty("text", target);
+    m_scanSettings->save();
+    if (!m_options.fixtureOnly && m_scanService && !m_scanService->isRunning()) {
+        ++m_snapshotRestoreRequest;
+        root->setProperty("snapshotRestorePending", true);
+        root->setProperty("snapshotRestoreNotice", QString());
+        root->setProperty("displayedRootPath", QString());
+        root->setProperty("displayedScanTime", QString());
+        root->setProperty("restoredScanNeedsRefresh", true);
+        if (auto* model = root->findChild<DiskViewModel*>(QStringLiteral("diskModel")))
+            model->clear();
+
+        m_pendingSnapshotTarget = target;
+        if (m_snapshotRestoreThread) {
+            m_snapshotRestoreCancel->store(true);
+        } else {
+            startSnapshotRestore(target);
         }
     }
     return true;
@@ -733,6 +907,31 @@ bool QmlHost::runListChecks(DiskViewModel* model, QString* detail)
 
 bool QmlHost::runSelfTest(QString* report)
 {
+    bool scanTargetSync = true;
+    QString scanTargetError;
+    if (m_options.fixtureOnly && m_scanSettings) {
+        auto* root = window();
+        auto* driveBox = root ? root->findChild<QObject*>(QStringLiteral("driveBox")) : nullptr;
+        const QString savedPath = m_scanSettings->lastPath();
+        auto* pathField = root ? root->findChild<QObject*>(QStringLiteral("pathField")) : nullptr;
+        const QVariantList drives = this->drives();
+        if (!driveBox || !pathField || drives.size() < 2) {
+            scanTargetSync = false;
+        } else {
+            for (int index = 0; index < 2; ++index) {
+                const QString target = drives.at(index).toMap().value(QStringLiteral("path")).toString();
+                if (!QMetaObject::invokeMethod(driveBox, "activated", Q_ARG(int, index))
+                    || root->property("scanTargetPath").toString() != target
+                    || pathField->property("text").toString() != target) {
+                    scanTargetSync = false;
+                    break;
+                }
+            }
+        }
+        setScanTarget(savedPath.isEmpty() ? QStringLiteral("C:\\") : savedPath);
+        m_scanSettings->setLastPath(savedPath);
+        m_scanSettings->save();
+    }
     // The address bar's location menu needs at least one fixed drive.
     if (QObject* root = m_engine.rootObjects().value(0)) {
         QQmlExpression drives(m_engine.rootContext(), root,
@@ -1145,6 +1344,7 @@ bool QmlHost::runSelfTest(QString* report)
     if (selectionSync) listDetail += QStringLiteral(",selection-sync");
     else listDetail += QStringLiteral(",bad-selection-sync");
     const bool pass = !hit.isEmpty() && regions && transform && navigate && back && paused && list && selectionSync
+                      && scanTargetSync
                       && viewFollows && drag && chartOk && columnsOk && legendNameGripOk
                       && columnsMenuToggleFail.isEmpty() && presetFail.isEmpty() && themeSwitch;
 
@@ -1170,6 +1370,9 @@ bool QmlHost::runSelfTest(QString* report)
                                  : QStringLiteral("bad-presets:%1").arg(presetFail))
                   .arg(themeSwitch ? QStringLiteral("theme-live") : QStringLiteral("bad-theme-live"))
                   .arg(pass ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+    *report += QStringLiteral("scan-target-sync\t%1\n")
+                   .arg(scanTargetSync ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+    if (!scanTargetError.isEmpty()) *report += scanTargetError + QLatin1Char('\n');
     if (!m_options.scanPath.isEmpty() && m_scanService) {
         // What the scan made of the settings, and how much of it was published
         // before it was over.
@@ -1192,6 +1395,12 @@ QVariantList QmlHost::drives() const
             {"path", QStringLiteral("C:\\")},
             {"label", QStringLiteral("C: (fixture)")},
             {"root", QStringLiteral("C:\\")},
+            {"detail", QStringLiteral("内置视觉验收数据")},
+            {"usedPercent", 0},
+        }, QVariantMap{
+            {"path", QStringLiteral("D:\\")},
+            {"label", QStringLiteral("D: (fixture)")},
+            {"root", QStringLiteral("D:\\")},
             {"detail", QStringLiteral("内置视觉验收数据")},
             {"usedPercent", 0},
         }};

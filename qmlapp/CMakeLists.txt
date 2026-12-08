@@ -12,6 +12,10 @@ qt_add_executable(diskview-qml
     src/main.cpp
     src/QmlHost.cpp src/QmlHost.h
     src/ScanService.cpp src/ScanService.h
+    src/SnapshotStore.cpp src/SnapshotStore.h
+    src/DiffSession.cpp src/DiffSession.h
+    src/PendingDeleteQueue.cpp src/PendingDeleteQueue.h
+    src/HistoryService.cpp src/HistoryService.h
     src/ScanSettings.cpp src/ScanSettings.h
     src/ChartItem.cpp src/ChartItem.h
     src/DiskViewModel.cpp src/DiskViewModel.h
@@ -31,7 +35,7 @@ set_source_files_properties(qml/Metrics.qml PROPERTIES QT_QML_SINGLETON_TYPE TRU
 qt_add_qml_module(diskview-qml
     URI DiskViewPrototype
     VERSION 1.0
-    QML_FILES qml/Main.qml qml/PaneHeader.qml qml/StyledScrollBar.qml qml/ScanSettingsDialog.qml qml/ThemeSettingsDialog.qml qml/ScanIssuesDialog.qml qml/Glyph.qml qml/DockWorkspace.qml qml/ThemedComboBox.qml qml/ThemedButton.qml qml/ColumnHandle.qml qml/ColumnStore.qml qml/TableCell.qml qml/PercentCell.qml qml/Metrics.qml qml/PathSuggestions.qml qml/SettingsContent.qml qml/SettingsWindow.qml)
+    QML_FILES qml/Main.qml qml/PaneHeader.qml qml/StyledScrollBar.qml qml/ScanSettingsDialog.qml qml/ThemeSettingsDialog.qml qml/ScanIssuesDialog.qml qml/HistoryDialog.qml qml/Glyph.qml qml/DockWorkspace.qml qml/ThemedComboBox.qml qml/ThemedButton.qml qml/ColumnHandle.qml qml/ColumnStore.qml qml/TableCell.qml qml/PercentCell.qml qml/Metrics.qml qml/PathSuggestions.qml qml/SettingsContent.qml qml/SettingsWindow.qml)
 qt_add_resources(diskview-qml "diskview_qml_fixture"
     PREFIX "/fixtures"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
@@ -49,7 +53,7 @@ qt_add_resources(diskview-qml "diskview_qml_icon"
     PREFIX "/"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}/.."
     FILES "${CMAKE_CURRENT_SOURCE_DIR}/../app.ico")
-target_link_libraries(diskview-qml PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick)
+target_link_libraries(diskview-qml PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Sql)
 # The scan helper needs the shell (to ask for authorization), the security
 # API (for the pipe's access control) and COM (for the session id).
 target_link_libraries(diskview-qml PRIVATE user32 shell32 advapi32 ole32 uuid dwmapi)
@@ -106,6 +110,10 @@ if(DISKVIEW_BUILD_PLUGIN)
         src/plugin_main.cpp
         src/QmlHost.cpp src/QmlHost.h
         src/ScanService.cpp src/ScanService.h
+        src/SnapshotStore.cpp src/SnapshotStore.h
+        src/DiffSession.cpp src/DiffSession.h
+        src/PendingDeleteQueue.cpp src/PendingDeleteQueue.h
+        src/HistoryService.cpp src/HistoryService.h
         src/ScanSettings.cpp src/ScanSettings.h
         src/ChartItem.cpp src/ChartItem.h
         src/DiskViewModel.cpp src/DiskViewModel.h
@@ -119,7 +127,7 @@ if(DISKVIEW_BUILD_PLUGIN)
     qt_add_qml_module(diskview-qml-app
         URI DiskViewPrototype
         VERSION 1.0
-        QML_FILES qml/Main.qml qml/PaneHeader.qml qml/StyledScrollBar.qml qml/ScanSettingsDialog.qml qml/ThemeSettingsDialog.qml qml/ScanIssuesDialog.qml qml/Glyph.qml qml/DockWorkspace.qml qml/ThemedComboBox.qml qml/ThemedButton.qml qml/ColumnHandle.qml qml/ColumnStore.qml qml/TableCell.qml qml/PercentCell.qml qml/Metrics.qml qml/PathSuggestions.qml qml/SettingsContent.qml qml/SettingsWindow.qml)
+        QML_FILES qml/Main.qml qml/PaneHeader.qml qml/StyledScrollBar.qml qml/ScanSettingsDialog.qml qml/ThemeSettingsDialog.qml qml/ScanIssuesDialog.qml qml/HistoryDialog.qml qml/Glyph.qml qml/DockWorkspace.qml qml/ThemedComboBox.qml qml/ThemedButton.qml qml/ColumnHandle.qml qml/ColumnStore.qml qml/TableCell.qml qml/PercentCell.qml qml/Metrics.qml qml/PathSuggestions.qml qml/SettingsContent.qml qml/SettingsWindow.qml)
     qt_add_resources(diskview-qml-app "diskview_qml_fixture"
         PREFIX "/fixtures"
         BASE "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
@@ -132,7 +140,7 @@ if(DISKVIEW_BUILD_PLUGIN)
         PREFIX "/"
         BASE "${CMAKE_CURRENT_SOURCE_DIR}/.."
         FILES "${CMAKE_CURRENT_SOURCE_DIR}/../app.ico")
-    target_link_libraries(diskview-qml-app PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick
+    target_link_libraries(diskview-qml-app PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Sql
         user32 shell32 advapi32 ole32 uuid dwmapi)
     target_include_directories(diskview-qml-app PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/..")
@@ -180,8 +188,9 @@ endforeach()
 # The scanner's contract with the caller: a held scan, the service on top of
 # it, and the directories the scan could not read.
 add_executable(diskview-scan-tests tests/scan-tests.cpp src/ScanService.cpp src/ScanSettings.cpp
+    src/SnapshotStore.cpp src/SnapshotStore.h
     "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/winshun/Ntfs.cpp")
-target_link_libraries(diskview-scan-tests PRIVATE Qt6::Core user32 shell32 advapi32 ole32 uuid)
+target_link_libraries(diskview-scan-tests PRIVATE Qt6::Core Qt6::Sql user32 shell32 advapi32 ole32 uuid)
 target_include_directories(diskview-scan-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_definitions(diskview-scan-tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
@@ -223,4 +232,38 @@ set_tests_properties(diskview_scan_settings PROPERTIES TIMEOUT 30)
 add_test(NAME diskview_scan_behaviour COMMAND diskview-scan-tests)
 set_tests_properties(diskview_scan_behaviour PROPERTIES TIMEOUT 60)
 add_test(NAME diskview_list_model COMMAND diskview-model-tests)
+
+# First-version history contracts: persistence, lazy comparison and the
+# pending-delete batch semantics are specified before their implementation.
+add_executable(diskview-history-tests tests/history-tests.cpp
+    src/SnapshotStore.cpp src/SnapshotStore.h
+    src/DiffSession.cpp src/DiffSession.h
+    src/PendingDeleteQueue.cpp src/PendingDeleteQueue.h)
+target_link_libraries(diskview-history-tests PRIVATE Qt6::Core Qt6::Sql)
+target_include_directories(diskview-history-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(diskview-history-tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    set_target_properties(diskview-history-tests PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
+set_target_properties(diskview-history-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    set_target_properties(diskview-history-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${config} "${CMAKE_BINARY_DIR}/tests")
+endforeach()
+add_test(NAME diskview_history COMMAND diskview-history-tests)
+set_tests_properties(diskview_history PROPERTIES TIMEOUT 30)
+
+add_executable(diskview-history-service-tests tests/history-service-tests.cpp
+    src/HistoryService.cpp src/HistoryService.h
+    src/SnapshotStore.cpp src/SnapshotStore.h
+    src/DiffSession.cpp src/DiffSession.h
+    src/PendingDeleteQueue.cpp src/PendingDeleteQueue.h)
+target_link_libraries(diskview-history-service-tests PRIVATE Qt6::Core Qt6::Sql)
+target_include_directories(diskview-history-service-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(diskview-history-service-tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    set_target_properties(diskview-history-service-tests PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
+set_target_properties(diskview-history-service-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+add_test(NAME diskview_history_service COMMAND diskview-history-service-tests)
+set_tests_properties(diskview_history_service PROPERTIES TIMEOUT 30)
 set_tests_properties(diskview_list_model PROPERTIES TIMEOUT 30)

@@ -7,10 +7,17 @@
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
+
+#include <atomic>
+#include <memory>
+
+#include "SnapshotStore.h"
 
 class ScanService;
 class ScanSettings;
 class ThemeBridge;
+class HistoryService;
 class QProcess;
 
 class QmlHost : public QObject {
@@ -72,6 +79,7 @@ public:
     };
 
     explicit QmlHost(Options options, QObject* parent = nullptr);
+    ~QmlHost() override;
 
     bool load(QString* error);
     // The window the QML module created, for a host that has to manage it.
@@ -79,6 +87,7 @@ public:
     ScanService* scanner() const { return m_scanService; }
     ScanSettings* settings() const { return m_scanSettings; }
     bool startScan(const QString& path, QString* error);
+    Q_INVOKABLE bool setScanTarget(const QString& path);
     bool runSelfTest(QString* report);
     bool saveScreenshot(const QString& path);
     // Opens the scan settings dialog of the window, if it has one.
@@ -132,10 +141,12 @@ signals:
 private:
     bool runDockChecks(QString* report);
     QVariantMap validateFileActionPath(const QString& path) const;
+    void startSnapshotRestore(const QString& target);
     Options m_options;
     QQmlApplicationEngine m_engine;
     ScanService* m_scanService = nullptr;
     ScanSettings* m_scanSettings = nullptr;
+    HistoryService* m_historyService = nullptr;
     ThemeBridge* m_theme = nullptr;
     // The pause held while the scan was waiting: the check is only true when
     // the paused scan really produced nothing.
@@ -145,4 +156,8 @@ private:
     QStringList m_loadWarnings;
     QProcess* m_searchProcess = nullptr;
     int m_searchRequest = 0;
+    quint64 m_snapshotRestoreRequest = 0;
+    QThread* m_snapshotRestoreThread = nullptr;
+    std::shared_ptr<std::atomic_bool> m_snapshotRestoreCancel;
+    QString m_pendingSnapshotTarget;
 };

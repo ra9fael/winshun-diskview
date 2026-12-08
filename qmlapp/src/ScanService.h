@@ -9,6 +9,7 @@
 #include <string>
 
 #include "ScanTree.h"
+#include "SnapshotStore.h"
 
 #include <atomic>
 #include <memory>
@@ -52,6 +53,9 @@ class ScanService : public QObject {
     Q_PROPERTY(bool elevated READ elevated NOTIFY stateChanged)
     // Why the fast scan was not used, when it was asked for and could not run.
     Q_PROPERTY(QString fallbackReason READ fallbackReason NOTIFY stateChanged)
+    Q_PROPERTY(QString snapshotPath READ snapshotPath NOTIFY snapshotChanged)
+    Q_PROPERTY(QString snapshotError READ snapshotError NOTIFY snapshotChanged)
+    Q_PROPERTY(QString snapshotScannedAt READ snapshotScannedAt NOTIFY snapshotChanged)
     // The directories the scan could not read, and the files whose size it
     // could not determine. A scan that reports them is still usable.
     Q_PROPERTY(int skippedDirs READ skippedDirs NOTIFY stateChanged)
@@ -87,6 +91,9 @@ public:
     bool fast() const { return m_fast; }
     bool elevated() const { return m_elevated; }
     QString fallbackReason() const { return m_fallbackReason; }
+    QString snapshotPath() const { return m_snapshotPath; }
+    QString snapshotError() const { return m_snapshotError; }
+    QString snapshotScannedAt() const { return m_snapshotScannedAt; }
     int skippedDirs() const { return m_skippedDirs; }
     int skippedLinks() const { return m_skippedLinks; }
     int unknownSizes() const { return m_unknownSizes; }
@@ -108,6 +115,12 @@ public:
     Q_INVOKABLE void resume();
     // Runs the last path again, with the settings as they are now.
     Q_INVOKABLE bool rescan();
+    // Restores the newest completed snapshot for display without touching the
+    // file system or starting a scan.
+    bool loadLatestSnapshot(FlatTree* tree, SnapshotInfo* info, QString* error = nullptr) const;
+    bool loadSnapshotForRoot(const QString& root, FlatTree* tree, SnapshotInfo* info,
+                             QString* error = nullptr) const;
+    QString snapshotStoreDirectory() const { return m_snapshotStore.directory(); }
     Q_INVOKABLE bool isRunning() const { return m_running.load(); }
     // The tree of the scan that just finished, or null. The caller moves it
     // into the model, so no second copy of a full scan is made.
@@ -125,6 +138,8 @@ signals:
     void partialTree(const FlatTree& tree);
     void failed(const QString& message);
     void cancelled();
+    void snapshotChanged();
+    void snapshotSaved(const QString& path);
 
 private:
     void setState(const QString& state);
@@ -148,6 +163,9 @@ private:
     bool m_fast = false;
     bool m_elevated = false;
     QString m_fallbackReason;
+    QString m_snapshotPath;
+    QString m_snapshotError;
+    QString m_snapshotScannedAt;
     int m_skippedDirs = 0;
     int m_skippedLinks = 0;
     int m_unknownSizes = 0;
@@ -164,4 +182,5 @@ private:
     std::atomic<bool> m_snapshotPending{false};
     std::shared_ptr<FlatTree> m_finishedTree;
     std::thread m_thread;
+    SnapshotStore m_snapshotStore;
 };
