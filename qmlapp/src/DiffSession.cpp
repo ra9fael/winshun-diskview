@@ -63,6 +63,12 @@ bool DiffSession::open(const QString& oldPath, const QString& newPath, QString* 
         if (error) *error = QStringLiteral("snapshot roots do not match");
         return false;
     }
+    if (!store.ensureChildIndex(oldPath, error)
+        || !store.ensureChildIndex(newPath, error)) {
+        m_oldInfo = {};
+        m_newInfo = {};
+        return false;
+    }
     m_old = store.open(oldPath, error);
     if (!m_old) return false;
     m_new = store.open(newPath, error);
@@ -76,10 +82,22 @@ bool DiffSession::open(const QString& oldPath, const QString& newPath, QString* 
 
 void DiffSession::close()
 {
+    closePageWorkspace();
     m_old.reset();
     m_new.reset();
     m_oldInfo = {};
     m_newInfo = {};
+}
+
+void DiffSession::closePageWorkspace() const
+{
+    if (m_pageDatabase.isValid()) m_pageDatabase.close();
+    m_pageDatabase = {};
+    if (!m_pageConnection.isEmpty() && QSqlDatabase::contains(m_pageConnection))
+        QSqlDatabase::removeDatabase(m_pageConnection);
+    m_pageConnection.clear();
+    m_pageCacheKey.clear();
+    m_pageTemporary.reset();
 }
 
 DiffKind DiffSession::classify(quint64 oldSize, quint64 newSize, bool oldExists, bool newExists)
@@ -245,57 +263,77 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
                                      : QStringLiteral("comparison is not open");
         return page;
     }
-    QTemporaryDir temporary;
-    if (!temporary.isValid()) {
-        if (error) *error = QStringLiteral("cannot create comparison workspace");
-        return page;
-    }
-    const QString connection = QStringLiteral("diff_page_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-    database.setDatabaseName(temporary.filePath(QStringLiteral("results.db")));
-    struct ConnectionCleanup {
-        QString name;
-        QSqlDatabase* database;
-        ~ConnectionCleanup()
-        {
-            if (database->isValid()) database->close();
-            *database = {};
-            if (QSqlDatabase::contains(name)) QSqlDatabase::removeDatabase(name);
+    QStringList kindKeys;
+    for (DiffKind kind : query.kinds) kindKeys.append(QString::number(static_cast<int>(kind)));
+    kindKeys.sort();
+    const QString cacheKey = normalizePath(parentPath).toCaseFolded() + QLatin1Char('\n')
+        + query.text.toCaseFolded() + QLatin1Char('\n') + kindKeys.join(',')
+        + QLatin1Char('\n') + QString::number(static_cast<int>(query.sort));
+    const bool rebuild = m_pageCacheKey != cacheKey;
+    if (rebuild) closePageWorkspace();
+    if (!m_pageDatabase.isValid()) {
+        m_pageTemporary = std::make_unique<QTemporaryDir>();
+        if (!m_pageTemporary->isValid()) {
+            m_pageTemporary.reset();
+            if (error) *error = QStringLiteral("cannot create comparison workspace");
+            return page;
         }
-    } cleanup {connection, &database};
+        m_pageConnection = QStringLiteral("diff_page_%1")
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        m_pageDatabase = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_pageConnection);
+        m_pageDatabase.setDatabaseName(m_pageTemporary->filePath(QStringLiteral("results.db")));
+        if (!m_pageDatabase.open()) {
+            if (error) *error = m_pageDatabase.lastError().text();
+            closePageWorkspace();
+            return page;
+        }
+    }
+    QSqlDatabase database = m_pageDatabase;
+    QSqlQuery sql(database);
     auto fail = [&](const QString& message) {
+        sql.exec(QStringLiteral("ROLLBACK"));
         if (error) *error = message;
+        m_pageCacheKey.clear();
         return page;
     };
-    if (!database.open()) return fail(database.lastError().text());
-    QSqlQuery sql(database);
-    const QStringList schema {
-        QStringLiteral("PRAGMA temp_store=FILE"),
-        QStringLiteral("CREATE TABLE old_entries (key TEXT PRIMARY KEY, name TEXT, size INTEGER, dir INTEGER, mtime INTEGER, children INTEGER)"),
-        QStringLiteral("CREATE TABLE new_entries (key TEXT PRIMARY KEY, name TEXT, size INTEGER, dir INTEGER, mtime INTEGER, children INTEGER)"),
-        QStringLiteral("CREATE TABLE changes (path TEXT, name TEXT, dir INTEGER, old_size INTEGER, new_size INTEGER, kind INTEGER, old_mtime INTEGER, new_mtime INTEGER, children INTEGER, sort_name TEXT)"),
-    };
-    for (const QString& statement : schema) if (!sql.exec(statement)) return fail(sql.lastError().text());
+    if (rebuild) {
+        const QStringList oldTables {
+            QStringLiteral("DROP TABLE IF EXISTS old_entries"),
+            QStringLiteral("DROP TABLE IF EXISTS new_entries"),
+            QStringLiteral("DROP TABLE IF EXISTS changes"),
+        };
+        for (const QString& statement : oldTables)
+            if (!sql.exec(statement)) return fail(sql.lastError().text());
+        const QStringList schema {
+            QStringLiteral("PRAGMA temp_store=FILE"),
+            QStringLiteral("CREATE TABLE old_entries (key TEXT PRIMARY KEY, name TEXT, size INTEGER, dir INTEGER, mtime INTEGER, children INTEGER)"),
+            QStringLiteral("CREATE TABLE new_entries (key TEXT PRIMARY KEY, name TEXT, size INTEGER, dir INTEGER, mtime INTEGER, children INTEGER)"),
+            QStringLiteral("CREATE TABLE changes (path TEXT, name TEXT, dir INTEGER, old_size INTEGER, new_size INTEGER, kind INTEGER, old_mtime INTEGER, new_mtime INTEGER, children INTEGER, sort_name TEXT)"),
+        };
+        for (const QString& statement : schema)
+            if (!sql.exec(statement)) return fail(sql.lastError().text());
+    }
 
-    QString readError;
-    if (!sql.exec(QStringLiteral("BEGIN"))) return fail(sql.lastError().text());
-    const qint64 oldId = findDirectory(*m_old, parentPath, &readError, cancelled);
-    if (oldId < 0) {
-        if (readError == QStringLiteral("comparison cancelled")
-            || readError == QStringLiteral("snapshot loading cancelled")) return fail(readError);
-        if (readError != QStringLiteral("comparison directory was not found: %1").arg(parentPath))
-            return fail(readError);
-        readError.clear();
-    }
-    const qint64 newId = findDirectory(*m_new, parentPath, &readError, cancelled);
-    if (newId < 0) {
-        if (readError == QStringLiteral("comparison cancelled")
-            || readError == QStringLiteral("snapshot loading cancelled")) return fail(readError);
-        if (readError != QStringLiteral("comparison directory was not found: %1").arg(parentPath))
-            return fail(readError);
-        readError.clear();
-    }
-    auto loadSide = [&](const SnapshotReader& reader, qint64 id, const QString& table) {
+    if (rebuild) {
+        QString readError;
+        if (!sql.exec(QStringLiteral("BEGIN"))) return fail(sql.lastError().text());
+        qint64 oldId = findDirectory(*m_old, parentPath, &readError, cancelled);
+        if (oldId < 0) {
+            if (readError == QStringLiteral("comparison cancelled")
+                || readError == QStringLiteral("snapshot loading cancelled")) return fail(readError);
+            if (readError != QStringLiteral("comparison directory was not found: %1").arg(parentPath))
+                return fail(readError);
+            readError.clear();
+        }
+        const qint64 newId = findDirectory(*m_new, parentPath, &readError, cancelled);
+        if (newId < 0) {
+            if (readError == QStringLiteral("comparison cancelled")
+                || readError == QStringLiteral("snapshot loading cancelled")) return fail(readError);
+            if (readError != QStringLiteral("comparison directory was not found: %1").arg(parentPath))
+                return fail(readError);
+            readError.clear();
+        }
+        auto loadSide = [&](const SnapshotReader& reader, qint64 id, const QString& table) {
         if (id < 0) return true;
         QSqlQuery insert(database);
         insert.prepare(QStringLiteral("INSERT INTO %1 VALUES (?, ?, ?, ?, ?, ?)").arg(table));
@@ -313,26 +351,27 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
         }, &readError, cancelled);
         return ok && readError.isEmpty();
     };
-    if (!loadSide(*m_old, oldId, QStringLiteral("old_entries"))
-        || !loadSide(*m_new, newId, QStringLiteral("new_entries"))) {
-        sql.exec(QStringLiteral("ROLLBACK"));
-        return fail(readError);
-    }
-    if (!sql.exec(QStringLiteral("COMMIT"))) return fail(sql.lastError().text());
+        if (!loadSide(*m_old, oldId, QStringLiteral("old_entries"))
+            || !loadSide(*m_new, newId, QStringLiteral("new_entries"))) {
+            sql.exec(QStringLiteral("ROLLBACK"));
+            return fail(readError);
+        }
 
-    const QString normalizedParent = normalizePath(parentPath);
+        const QString normalizedParent = normalizePath(parentPath);
     const QString baseSelect = QStringLiteral(
         "SELECT ? || COALESCE(o.name,n.name), COALESCE(o.name,n.name), COALESCE(n.dir,o.dir), COALESCE(o.size,0), COALESCE(n.size,0), "
-        "CASE WHEN o.key IS NULL THEN 2 WHEN n.key IS NULL THEN 3 WHEN n.size>o.size THEN 0 ELSE 1 END, "
+        "CASE WHEN o.key IS NULL THEN 2 WHEN n.key IS NULL THEN 3 WHEN n.size>o.size THEN 0 "
+        "WHEN n.size<o.size THEN 1 ELSE 4 END, "
         "COALESCE(o.mtime,0), COALESCE(n.mtime,0), COALESCE(n.children,o.children), "
         "COALESCE(o.name,n.name) FROM old_entries o LEFT JOIN new_entries n ON n.key=o.key "
-        "WHERE n.key IS NULL OR o.size<>n.size");
+        "WHERE n.key IS NULL OR o.size<>n.size "
+        "OR (COALESCE(n.dir,o.dir)=1 AND COALESCE(n.children,o.children)=1)");
     const QString addSelect = QStringLiteral(
         "SELECT ? || n.name,n.name,n.dir,0,n.size,2,0,n.mtime,n.children,n.name FROM new_entries n "
         "WHERE NOT EXISTS(SELECT 1 FROM old_entries o WHERE o.key=n.key)");
-    QSqlQuery changed(database);
+        QSqlQuery changed(database);
     const QStringList changeQueries {baseSelect, addSelect};
-    for (int side = 0; side < changeQueries.size(); ++side) {
+        for (int side = 0; side < changeQueries.size(); ++side) {
         if (cancelled && cancelled()) return fail(QStringLiteral("comparison cancelled"));
         QString statement = changeQueries.at(side);
         if (!query.text.isEmpty()) {
@@ -357,19 +396,26 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
         if (!changed.exec()) return fail(changed.lastError().text());
         changed.finish();
     }
-    if (!query.kinds.isEmpty()) {
+        if (!query.kinds.isEmpty()) {
         QStringList allowed;
         for (DiffKind kind : query.kinds) allowed.append(QString::number(static_cast<int>(kind)));
-        if (!sql.exec(QStringLiteral("DELETE FROM changes WHERE kind NOT IN (%1)").arg(allowed.join(','))))
+        if (!sql.exec(QStringLiteral(
+                "DELETE FROM changes WHERE kind NOT IN (%1) AND NOT (kind=4 AND dir=1 AND children=1)")
+                .arg(allowed.join(','))))
             return fail(sql.lastError().text());
+    }
+        if (!sql.exec(QStringLiteral("COMMIT"))) return fail(sql.lastError().text());
     }
 
     QSqlQuery counts(database);
-    if (!counts.exec(QStringLiteral("SELECT COUNT(*), SUM(kind=2), SUM(kind=3), SUM(kind=0), SUM(kind=1) FROM changes"))
+    if (!counts.exec(QStringLiteral(
+            "SELECT COUNT(*), SUM(kind<>4), SUM(kind=2), SUM(kind=3), SUM(kind=0), SUM(kind=1) FROM changes"))
         || !counts.next()) return fail(counts.lastError().text());
-    page.totalCount = counts.value(0).toLongLong();
-    page.added = counts.value(1).toLongLong(); page.removed = counts.value(2).toLongLong();
-    page.grew = counts.value(3).toLongLong(); page.shrank = counts.value(4).toLongLong();
+    page.rowCount = counts.value(0).toLongLong();
+    page.totalCount = counts.value(1).toLongLong();
+    page.added = counts.value(2).toLongLong(); page.removed = counts.value(3).toLongLong();
+    page.grew = counts.value(4).toLongLong(); page.shrank = counts.value(5).toLongLong();
+    const QString normalizedParent = normalizePath(parentPath);
     QString order = query.sort == DiffSort::NameAscending
         ? QStringLiteral("sort_name ASC, name ASC")
         : query.sort == DiffSort::SizeDescending
@@ -390,7 +436,8 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
         node.hasChildren = node.isDirectory && results.value(8).toBool();
         page.rows.append(std::move(node));
     }
-    results.finish(); counts.finish(); changed.finish(); sql.finish();
+    results.finish(); counts.finish(); sql.finish();
+    m_pageCacheKey = cacheKey;
     return page;
 }
 
@@ -520,8 +567,10 @@ DiffPage DiffSession::searchPage(const QString& text, const DiffQuery& query, qi
     QSqlQuery counts(database);
     if (!counts.exec(QStringLiteral("SELECT COUNT(*),SUM(kind=2),SUM(kind=3),SUM(kind=0),SUM(kind=1) FROM changes")) || !counts.next())
         return fail(counts.lastError().text());
-    page.totalCount=counts.value(0).toLongLong(); page.added=counts.value(1).toLongLong();
+    page.totalCount=counts.value(0).toLongLong();
+    page.added=counts.value(1).toLongLong();
     page.removed=counts.value(2).toLongLong(); page.grew=counts.value(3).toLongLong(); page.shrank=counts.value(4).toLongLong();
+    page.rowCount = page.totalCount;
     const QString order = query.sort == DiffSort::NameAscending ? QStringLiteral("sort_name,name")
         : query.sort == DiffSort::SizeDescending ? QStringLiteral("new_size DESC,sort_name,name")
         : QStringLiteral("(new_size-old_size) DESC,sort_name,name");

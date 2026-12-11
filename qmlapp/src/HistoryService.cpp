@@ -90,23 +90,12 @@ public slots:
             differences = m_diff.searchPage(filter, query,
                 static_cast<qint64>(page) * pageCount, pageCount, &error,
                 [cancel] { return cancel->load(); });
-            rowCount = static_cast<int>(differences.totalCount);
+            rowCount = static_cast<int>(differences.rowCount);
         } else {
-            const QVector<DiffNode> nodes = m_diff.children(parentPath, query, &error,
+            differences = m_diff.childrenPage(parentPath, query,
+                static_cast<qint64>(page) * pageCount, pageCount, &error,
                 [cancel] { return cancel->load(); });
-            rowCount = nodes.size();
-            for (const DiffNode& node : nodes) {
-                switch (node.kind) {
-                case DiffKind::Added: ++differences.added; ++differences.totalCount; break;
-                case DiffKind::Removed: ++differences.removed; ++differences.totalCount; break;
-                case DiffKind::Grew: ++differences.grew; ++differences.totalCount; break;
-                case DiffKind::Shrank: ++differences.shrank; ++differences.totalCount; break;
-                default: break;
-                }
-            }
-            const qsizetype offset = std::min<qsizetype>(
-                static_cast<qsizetype>(page) * pageCount, nodes.size());
-            differences.rows = nodes.mid(offset, pageCount);
+            rowCount = static_cast<int>(differences.rowCount);
         }
 
         QVariantList rows;

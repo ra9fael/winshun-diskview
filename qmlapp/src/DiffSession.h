@@ -3,6 +3,8 @@
 #include "SnapshotStore.h"
 
 #include <QVector>
+#include <QSqlDatabase>
+#include <QTemporaryDir>
 
 #include <memory>
 #include <functional>
@@ -44,6 +46,7 @@ struct DiffQuery {
 struct DiffPage {
     QVector<DiffNode> rows;
     qint64 totalCount = 0;
+    qint64 rowCount = 0;
     qint64 added = 0;
     qint64 removed = 0;
     qint64 grew = 0;
@@ -94,9 +97,14 @@ private:
                                       const QVector<SnapshotEntry>& newEntries,
                                       const QString& parentPath, const DiffQuery& query,
                                       QString* error, const std::function<bool()>& cancelled) const;
+    void closePageWorkspace() const;
 
     SnapshotInfo m_oldInfo;
     SnapshotInfo m_newInfo;
     std::unique_ptr<SnapshotReader> m_old;
     std::unique_ptr<SnapshotReader> m_new;
+    mutable std::unique_ptr<QTemporaryDir> m_pageTemporary;
+    mutable QSqlDatabase m_pageDatabase;
+    mutable QString m_pageConnection;
+    mutable QString m_pageCacheKey;
 };

@@ -13,6 +13,9 @@
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QUuid>
 
 #include <algorithm>
 #include <cstdio>
@@ -283,6 +286,54 @@ void testDiffKeepsUnchangedDirectoriesWithChangedChildren()
     const QVector<DiffNode> nested = diff.children(QStringLiteral("folder"), {}, &error);
     check(error.isEmpty() && nested.size() == 2,
           "the unchanged directory can be expanded to show its changed children");
+    const DiffPage page = diff.childrenPage({}, {}, 0, 200, &error);
+    check(error.isEmpty() && page.rowCount == 1 && page.totalCount == 0
+              && page.rows.size() == 1 && page.rows.first().kind == DiffKind::Unchanged,
+          "paged comparison retains expandable unchanged directories outside change totals");
+}
+
+void testDiffAddsChildIndexToLegacySnapshots()
+{
+    QTemporaryDir dir(QDir::current().filePath(QStringLiteral("dv-history-index-XXXXXX")));
+    check(dir.isValid(), "the legacy snapshot index directory is usable");
+    if (!dir.isValid()) return;
+    SnapshotStore store(dir.path());
+    const QString path = saveSnapshot(store, oldTree(), metadata(QStringLiteral("D:\\"), 100, 1110, 4, 2));
+
+    const QString connection = QStringLiteral("history_index_%1")
+        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+        database.setDatabaseName(path);
+        check(database.open(), "the legacy snapshot opens for index fixture setup");
+        QSqlQuery query(database);
+        check(query.exec(QStringLiteral("DROP INDEX entries_parent_id")),
+              "the fixture uses the pre-index snapshot schema");
+        database.close();
+    }
+    QSqlDatabase::removeDatabase(connection);
+
+    DiffSession diff;
+    QString error;
+    check(diff.open(path, path, &error), "comparison opens a legacy snapshot without its child index");
+    check(error.isEmpty(), "index upgrade does not report an error");
+
+    const QString verifyConnection = QStringLiteral("history_verify_index_%1")
+        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), verifyConnection);
+        database.setDatabaseName(path);
+        check(database.open(), "the upgraded snapshot can be inspected");
+        QSqlQuery query(database);
+        bool found = false;
+        if (query.exec(QStringLiteral("PRAGMA index_list(entries)"))) {
+            while (query.next())
+                found = found || query.value(1).toString() == QStringLiteral("entries_parent_id");
+        }
+        check(found, "comparison adds the indexed parent lookup to legacy snapshots");
+        database.close();
+    }
+    QSqlDatabase::removeDatabase(verifyConnection);
 }
 
 void testDiffRejectsDifferentRoots()
@@ -394,6 +445,7 @@ int main(int argc, char** argv)
     testSnapshotListAndCorruption();
     testDiffClassifiesAndLoadsLazily();
     testDiffKeepsUnchangedDirectoriesWithChangedChildren();
+    testDiffAddsChildIndexToLegacySnapshots();
     testDiffRejectsDifferentRoots();
     testDiffAllowsDifferentDirectoriesOnSameDrive();
     testPagedDiffUsesExternalResults();

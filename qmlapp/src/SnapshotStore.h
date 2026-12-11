@@ -84,6 +84,7 @@ public:
               qint64 maximumEntries = std::numeric_limits<qint64>::max(),
               qint64* actualEntries = nullptr) const;
     bool readInfo(const QString& path, SnapshotInfo* info, QString* error = nullptr) const;
+    bool ensureChildIndex(const QString& path, QString* error = nullptr) const;
     std::unique_ptr<SnapshotReader> open(const QString& path, QString* error = nullptr) const;
     QVector<SnapshotInfo> list(QString* error = nullptr) const;
     bool remove(const QString& path, QString* error = nullptr) const;

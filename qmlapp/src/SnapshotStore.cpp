@@ -488,6 +488,46 @@ bool SnapshotStore::readInfo(const QString& path, SnapshotInfo* info, QString* e
     return readInfoFromDatabase(QFileInfo(path).absoluteFilePath(), info, error);
 }
 
+bool SnapshotStore::ensureChildIndex(const QString& path, QString* error) const
+{
+    setError(error, {});
+    const QString connection = connectionName();
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+    database.setDatabaseName(QFileInfo(path).absoluteFilePath());
+    if (!database.open()) {
+        setError(error, sqlError(database));
+        database = {};
+        QSqlDatabase::removeDatabase(connection);
+        return false;
+    }
+
+    bool ok = true;
+    QSqlQuery query(database);
+    if (!query.exec(QStringLiteral("PRAGMA index_list(entries)"))) {
+        setError(error, sqlError(query));
+        ok = false;
+    } else {
+        bool found = false;
+        while (query.next()) {
+            if (query.value(1).toString() == QStringLiteral("entries_parent_id")) {
+                found = true;
+                break;
+            }
+        }
+        query.finish();
+        if (!found && !query.exec(QStringLiteral(
+                "CREATE INDEX entries_parent_id ON entries(parent_id, id)"))) {
+            setError(error, sqlError(query));
+            ok = false;
+        }
+    }
+    query.finish();
+    database.close();
+    database = {};
+    QSqlDatabase::removeDatabase(connection);
+    return ok;
+}
+
 bool SnapshotStore::load(const QString& path, FlatTree* tree, SnapshotInfo* info, QString* error,
                          const std::function<bool()>& cancelled, qint64 maximumEntries,
                          qint64* actualEntries) const
