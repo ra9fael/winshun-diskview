@@ -80,8 +80,10 @@ class ReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(package, 'w') as archive:
             archive.writestr('plugin.json', json.dumps(self.manifest))
             for name in ('diskview-qml.exe', 'DiskViewQmlApp.dll', 'app.ico', 'README.md',
-                         'qml/QtQuick/Controls/qmldir', 'qml/QtQuick/Controls/qtquickcontrols2plugin.dll',
-                         'qml/QtQuick/Controls/plugins.qmltypes'):
+                          'qml/QtQuick/Controls/qmldir', 'qml/QtQuick/Controls/qtquickcontrols2plugin.dll',
+                          'qml/QtQuick/Controls/plugins.qmltypes', 'qml/QtQuick/Window/qmldir',
+                          'qml/QtQuick/Window/quickwindowplugin.dll',
+                          'qml/QtQuick/Window/quickwindow.qmltypes'):
                 archive.writestr(name, b'test')
         package.with_suffix('.wsplugin.sha256').write_text(hashlib.sha256(package.read_bytes()).hexdigest())
         release.verify_package(self.root)

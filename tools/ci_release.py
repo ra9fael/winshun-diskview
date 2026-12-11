@@ -96,7 +96,8 @@ def verify_package(folder):
             raise ValueError('Packaged manifest differs from QML source')
         for name in (actual['runtime']['program'], 'DiskViewQmlApp.dll', actual['icon'], 'README.md',
                      'qml/QtQuick/Controls/qmldir', 'qml/QtQuick/Controls/qtquickcontrols2plugin.dll',
-                     'qml/QtQuick/Controls/plugins.qmltypes'):
+                     'qml/QtQuick/Controls/plugins.qmltypes', 'qml/QtQuick/Window/qmldir',
+                     'qml/QtQuick/Window/quickwindowplugin.dll', 'qml/QtQuick/Window/quickwindow.qmltypes'):
             if not archive.read(name):
                 raise ValueError(f'Empty runtime asset {name}')
         if 'diskview.exe' in archive.namelist():

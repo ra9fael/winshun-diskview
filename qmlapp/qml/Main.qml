@@ -551,7 +551,7 @@ ApplicationWindow {
     ThemeSettingsDialog { id: themeDialog }
     ScanIssuesDialog { id: issuesDialog; objectName: "scanIssuesDialog" }
     HistoryDialog { id: historyDialog; objectName: "historyDialog" }
-
+    CompareWindow { id: compareWindow; objectName: "compareWindow" }
     function targetPath() { return contextMenu.targetId.length ? diskModel.pathForNode(contextMenu.targetId) : contextMenu.targetPath }
     function targetAllowed() {
         const path = targetPath()
@@ -1423,6 +1423,16 @@ ApplicationWindow {
                     text: "扫描历史"
                     Layout.minimumWidth: 88
                     onClicked: historyDialog.open()
+                }
+                ThemedButton {
+                    iconName: "git-diff"
+                    text: qsTr("快照对比")
+                    Layout.minimumWidth: 88
+                    onClicked: {
+                        historyService.refresh()
+                        compareWindow.show()
+                        compareWindow.raise()
+                    }
                 }
                 ThemedButton {
                     iconName: "gear"

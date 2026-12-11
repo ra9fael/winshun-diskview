@@ -6,7 +6,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QEventLoop>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -73,13 +75,59 @@ void testService()
     check(service.snapshots().size() == 2, "service lists snapshots newest first");
     check(service.refresh() && service.snapshots().size() == 2,
           "refresh keeps snapshots from the configured data directory");
+    quint64 actualDatabaseBytes = 0;
+    for (const QVariant& snapshot : service.snapshots()) {
+        const QVariantMap item = snapshot.toMap();
+        const quint64 allocation = item.value(QStringLiteral("databaseBytes")).toULongLong();
+        actualDatabaseBytes += allocation;
+        check(allocation > 0, "each snapshot reports its allocated disk space");
+    }
+    check(service.snapshotStorageBytes() == actualDatabaseBytes,
+          "history reports the sum of snapshot disk allocations");
     service.setBaseline(oldPath);
     service.setCurrent(newPath);
+    QEventLoop compareLoop;
+    QObject::connect(&service, &HistoryService::diffChanged, &compareLoop, [&] {
+        if (!service.compareBusy()) compareLoop.quit();
+    });
     check(service.compare(), "service opens the selected comparison");
+    QTimer::singleShot(5000, &compareLoop, &QEventLoop::quit);
+    if (service.compareBusy()) compareLoop.exec();
+    check(!service.compareBusy(), "background comparison completes");
+    check(service.compareReady(), "the comparison session remains open after a request");
     check(service.diffRows().size() == 1, "service exposes matching changed rows");
+    check(service.diffTotalCount() == 1 && service.diffPage() == 0,
+          "service reports the current result page and total");
     if (service.diffRows().size() == 1)
-        check(service.diffRows().first().toMap().value(QStringLiteral("kind")) == QStringLiteral("grew"),
+    {
+        const QVariantMap row = service.diffRows().first().toMap();
+        check(row.value(QStringLiteral("kind")) == QStringLiteral("grew"),
               "service exposes the change kind");
+        check(row.value(QStringLiteral("deltaDisplayText")).toString().startsWith(QStringLiteral("增加 "))
+                  && row.value(QStringLiteral("oldSizeText")).toString() == QStringLiteral("10 B")
+                  && row.value(QStringLiteral("newSizeText")).toString() == QStringLiteral("20 B"),
+              "service formats old, new and changed sizes in readable units");
+    }
+    QEventLoop searchLoop;
+    QObject::connect(&service, &HistoryService::diffChanged, &searchLoop, [&] {
+        if (!service.compareBusy()) searchLoop.quit();
+    });
+    check(service.compare(QStringLiteral("file")), "service starts full-snapshot search");
+    QTimer::singleShot(5000, &searchLoop, &QEventLoop::quit);
+    if (service.compareBusy()) searchLoop.exec();
+    check(!service.compareBusy() && service.diffTotalCount() == 1
+              && service.diffRows().size() == 1,
+          "service exposes full-snapshot search results through bounded paging");
+
+    QEventLoop reuseLoop;
+    QObject::connect(&service, &HistoryService::diffChanged, &reuseLoop, [&] {
+        if (!service.compareBusy()) reuseLoop.quit();
+    });
+    check(service.compare(), "service reuses the selected comparison session");
+    QTimer::singleShot(5000, &reuseLoop, &QEventLoop::quit);
+    if (service.compareBusy()) reuseLoop.exec();
+    check(!service.compareBusy() && service.compareReady() && service.diffRows().size() == 1,
+          "repeated comparison requests complete on the retained session");
 
     const QString file = QDir(data.path()).filePath(QStringLiteral("remove.txt"));
     QFile create(file);

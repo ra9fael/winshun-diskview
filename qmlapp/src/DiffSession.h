@@ -5,6 +5,7 @@
 #include <QVector>
 
 #include <memory>
+#include <functional>
 
 enum class DiffKind {
     Grew,
@@ -40,6 +41,15 @@ struct DiffQuery {
     QString text;
 };
 
+struct DiffPage {
+    QVector<DiffNode> rows;
+    qint64 totalCount = 0;
+    qint64 added = 0;
+    qint64 removed = 0;
+    qint64 grew = 0;
+    qint64 shrank = 0;
+};
+
 class DiffSession {
 public:
     DiffSession() = default;
@@ -49,9 +59,17 @@ public:
     bool isOpen() const { return m_old && m_new; }
 
     QVector<DiffNode> children(const QString& parentPath, const DiffQuery& query = {},
-                               QString* error = nullptr) const;
+                               QString* error = nullptr,
+                               const std::function<bool()>& cancelled = {}) const;
+    DiffPage childrenPage(const QString& parentPath, const DiffQuery& query, qint64 offset,
+                          int limit, QString* error = nullptr,
+                          const std::function<bool()>& cancelled = {}) const;
+    DiffPage searchPage(const QString& text, const DiffQuery& query, qint64 offset,
+                        int limit, QString* error = nullptr,
+                        const std::function<bool()>& cancelled = {}) const;
     QVector<DiffNode> search(const QString& text, const DiffQuery& query = {},
-                             QString* error = nullptr) const;
+                             QString* error = nullptr,
+                             const std::function<bool()>& cancelled = {}) const;
 
     const SnapshotInfo& oldInfo() const { return m_oldInfo; }
     const SnapshotInfo& newInfo() const { return m_newInfo; }
@@ -71,11 +89,11 @@ private:
     static DiffNode makeNode(const QString& path, const QString& name,
                              const SnapshotEntry* oldEntry, const SnapshotEntry* newEntry);
     qint64 findDirectory(const SnapshotReader& reader, const QString& path,
-                         QString* error) const;
+                         QString* error, const std::function<bool()>& cancelled) const;
     QVector<DiffNode> compareEntries(const QVector<SnapshotEntry>& oldEntries,
-                                     const QVector<SnapshotEntry>& newEntries,
-                                     const QString& parentPath, const DiffQuery& query,
-                                     QString* error) const;
+                                      const QVector<SnapshotEntry>& newEntries,
+                                      const QString& parentPath, const DiffQuery& query,
+                                      QString* error, const std::function<bool()>& cancelled) const;
 
     SnapshotInfo m_oldInfo;
     SnapshotInfo m_newInfo;

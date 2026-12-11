@@ -8,6 +8,7 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSqlRecord>
 #include <QVariant>
 
 #include <atomic>
@@ -74,7 +75,8 @@ QString entryQuery(bool all)
     return all
         ? QStringLiteral("SELECT id, parent_id, name, size, is_dir, mtime, attributes "
                          "FROM entries ORDER BY id")
-        : QStringLiteral("SELECT id, parent_id, name, size, is_dir, mtime, attributes "
+        : QStringLiteral("SELECT id, parent_id, name, size, is_dir, mtime, attributes, "
+                         "EXISTS(SELECT 1 FROM entries child WHERE child.parent_id = entries.id) "
                          "FROM entries WHERE parent_id = ? ORDER BY id");
 }
 
@@ -88,6 +90,7 @@ SnapshotEntry readEntry(const QSqlQuery& query)
     entry.isDirectory = query.value(4).toInt() != 0;
     entry.modified = query.value(5).toUInt();
     entry.attributes = query.value(6).toUInt();
+    entry.hasChildren = query.record().count() > 7 && query.value(7).toBool();
     return entry;
 }
 
@@ -108,7 +111,8 @@ SnapshotReader::~SnapshotReader()
     QSqlDatabase::removeDatabase(m_connectionName);
 }
 
-QVector<SnapshotEntry> SnapshotReader::children(qint64 parentId, QString* error) const
+QVector<SnapshotEntry> SnapshotReader::children(qint64 parentId, QString* error,
+                                                const std::function<bool()>& cancelled) const
 {
     QVector<SnapshotEntry> result;
     if (!QSqlDatabase::contains(m_connectionName)) {
@@ -122,8 +126,41 @@ QVector<SnapshotEntry> SnapshotReader::children(qint64 parentId, QString* error)
         setError(error, sqlError(query));
         return result;
     }
-    while (query.next()) result.append(readEntry(query));
+    while (query.next()) {
+        if (cancelled && cancelled()) {
+            setError(error, QStringLiteral("snapshot loading cancelled"));
+            return {};
+        }
+        result.append(readEntry(query));
+    }
     return result;
+}
+
+bool SnapshotReader::forEachChild(qint64 parentId,
+                                  const std::function<bool(const SnapshotEntry&)>& visitor,
+                                  QString* error, const std::function<bool()>& cancelled) const
+{
+    setError(error, {});
+    if (!QSqlDatabase::contains(m_connectionName)) {
+        setError(error, QStringLiteral("snapshot connection is closed"));
+        return false;
+    }
+    QSqlQuery query(QSqlDatabase::database(m_connectionName));
+    query.setForwardOnly(true);
+    query.prepare(entryQuery(false));
+    query.addBindValue(parentId);
+    if (!query.exec()) {
+        setError(error, sqlError(query));
+        return false;
+    }
+    while (query.next()) {
+        if (cancelled && cancelled()) {
+            setError(error, QStringLiteral("snapshot loading cancelled"));
+            return false;
+        }
+        if (!visitor(readEntry(query))) return true;
+    }
+    return true;
 }
 
 bool SnapshotReader::hasChildren(qint64 parentId, QString* error) const
@@ -142,7 +179,8 @@ bool SnapshotReader::hasChildren(qint64 parentId, QString* error) const
     return query.next();
 }
 
-QVector<SnapshotEntry> SnapshotReader::allEntries(QString* error) const
+QVector<SnapshotEntry> SnapshotReader::allEntries(QString* error,
+                                                   const std::function<bool()>& cancelled) const
 {
     QVector<SnapshotEntry> result;
     if (!QSqlDatabase::contains(m_connectionName)) {
@@ -154,8 +192,38 @@ QVector<SnapshotEntry> SnapshotReader::allEntries(QString* error) const
         setError(error, sqlError(query));
         return result;
     }
-    while (query.next()) result.append(readEntry(query));
+    while (query.next()) {
+        if (cancelled && cancelled()) {
+            setError(error, QStringLiteral("snapshot loading cancelled"));
+            return {};
+        }
+        result.append(readEntry(query));
+    }
     return result;
+}
+
+bool SnapshotReader::forEachEntry(const std::function<bool(const SnapshotEntry&)>& visitor,
+                                  QString* error, const std::function<bool()>& cancelled) const
+{
+    setError(error, {});
+    if (!QSqlDatabase::contains(m_connectionName)) {
+        setError(error, QStringLiteral("snapshot connection is closed"));
+        return false;
+    }
+    QSqlQuery query(QSqlDatabase::database(m_connectionName));
+    query.setForwardOnly(true);
+    if (!query.exec(entryQuery(true))) {
+        setError(error, sqlError(query));
+        return false;
+    }
+    while (query.next()) {
+        if (cancelled && cancelled()) {
+            setError(error, QStringLiteral("snapshot loading cancelled"));
+            return false;
+        }
+        if (!visitor(readEntry(query))) return true;
+    }
+    return true;
 }
 
 bool SnapshotReader::loadFlat(FlatTree* tree, const std::function<bool()>& cancelled,
@@ -308,7 +376,8 @@ QString SnapshotStore::save(const FlatTree& tree, const SnapshotWriteInfo& info,
     ok = ok && execute(query, QStringLiteral("CREATE TABLE entries ("
                                                "id INTEGER PRIMARY KEY, parent_id INTEGER, name TEXT NOT NULL, "
                                                "size INTEGER NOT NULL, is_dir INTEGER NOT NULL, "
-                                               "mtime INTEGER NOT NULL, attributes INTEGER NOT NULL)"), error);
+                                                "mtime INTEGER NOT NULL, attributes INTEGER NOT NULL)"), error);
+    ok = ok && execute(query, QStringLiteral("CREATE INDEX entries_parent_id ON entries(parent_id, id)"), error);
     ok = ok && execute(query, QStringLiteral("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"), error);
     if (ok && !database.transaction()) {
         setError(error, sqlError(database));

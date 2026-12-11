@@ -17,7 +17,8 @@ on disk. So the package ships exactly those three files (about 42 KB) and
 nothing else Qt-related.
 
 The archive holds: plugin.json, the program, the app DLL, the icon, the READMEs
-and LICENSE, and the three Controls files. Well under WinShun's 256 MB limit.
+and LICENSE, and the host-missing Controls and Window module files. Well under
+WinShun's 256 MB limit.
 
 Standard library only.
 """
@@ -42,6 +43,7 @@ MAX_BYTES = 256 << 20  # WinShun's archive limit (src/plugin/Install.h)
 # The top-level Controls module the host's qml tree lacks. The styles and
 # Templates/Layouts are the host's.
 CONTROLS_FILES = ["qmldir", "qtquickcontrols2plugin.dll", "plugins.qmltypes"]
+WINDOW_FILES = ["qmldir", "quickwindowplugin.dll", "quickwindow.qmltypes"]
 
 
 def fail(msg: str) -> int:
@@ -77,6 +79,10 @@ def main() -> int:
     for name in CONTROLS_FILES:
         if not (controls / name).is_file():
             return fail(f"{name} not found under {controls}: is this the Qt the DLL was built against?")
+    window = Path(args.qt) / "qml" / "QtQuick" / "Window"
+    for name in WINDOW_FILES:
+        if not (window / name).is_file():
+            return fail(f"{name} not found under {window}: is this the Qt the DLL was built against?")
 
     staging_root = ROOT / "build" / "qml-package"
     staging_root.mkdir(parents=True, exist_ok=True)
@@ -100,6 +106,10 @@ def main() -> int:
         target_dir.mkdir(parents=True)
         for name in CONTROLS_FILES:
             shutil.copy2(controls / name, target_dir / name)
+        window_dir = staging / "qml" / "QtQuick" / "Window"
+        window_dir.mkdir(parents=True)
+        for name in WINDOW_FILES:
+            shutil.copy2(window / name, window_dir / name)
 
         files = sorted(p.relative_to(staging).as_posix() for p in staging.rglob("*") if p.is_file())
         total = sum((staging / f).stat().st_size for f in files)

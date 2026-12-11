@@ -51,9 +51,17 @@ public:
     SnapshotReader(const SnapshotReader&) = delete;
     SnapshotReader& operator=(const SnapshotReader&) = delete;
 
-    QVector<SnapshotEntry> children(qint64 parentId, QString* error = nullptr) const;
+    QVector<SnapshotEntry> children(qint64 parentId, QString* error = nullptr,
+                                    const std::function<bool()>& cancelled = {}) const;
+    bool forEachChild(qint64 parentId, const std::function<bool(const SnapshotEntry&)>& visitor,
+                      QString* error = nullptr,
+                      const std::function<bool()>& cancelled = {}) const;
     bool hasChildren(qint64 parentId, QString* error = nullptr) const;
-    QVector<SnapshotEntry> allEntries(QString* error = nullptr) const;
+    QVector<SnapshotEntry> allEntries(QString* error = nullptr,
+                                      const std::function<bool()>& cancelled = {}) const;
+    bool forEachEntry(const std::function<bool(const SnapshotEntry&)>& visitor,
+                      QString* error = nullptr,
+                      const std::function<bool()>& cancelled = {}) const;
     bool loadFlat(FlatTree* tree, const std::function<bool()>& cancelled = {},
                   QString* error = nullptr, qint64 maximumEntries = std::numeric_limits<qint64>::max(),
                   qint64* actualEntries = nullptr) const;

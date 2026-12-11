@@ -252,6 +252,39 @@ void testDiffClassifiesAndLoadsLazily()
           "comparison search finds a matching path");
 }
 
+void testDiffKeepsUnchangedDirectoriesWithChangedChildren()
+{
+    QTemporaryDir dir(QDir::current().filePath(QStringLiteral("dv-history-tree-XXXXXX")));
+    check(dir.isValid(), "the unchanged-directory comparison directory is usable");
+    if (!dir.isValid()) return;
+
+    TreeBuilder oldBuilder;
+    TreeBuilder newBuilder;
+    const int oldRoot = oldBuilder.add(QStringLiteral("D:\\"), -1, 100, true);
+    const int newRoot = newBuilder.add(QStringLiteral("D:\\"), -1, 100, true);
+    const int oldFolder = oldBuilder.add(QStringLiteral("folder"), oldRoot, 50, true);
+    const int newFolder = newBuilder.add(QStringLiteral("folder"), newRoot, 50, true);
+    oldBuilder.add(QStringLiteral("before.bin"), oldFolder, 50, false);
+    newBuilder.add(QStringLiteral("after.bin"), newFolder, 50, false);
+
+    SnapshotStore store(dir.path());
+    const QString oldPath = saveSnapshot(store, oldBuilder.tree,
+        metadata(QStringLiteral("D:\\"), 100, 100, 1, 1));
+    const QString newPath = saveSnapshot(store, newBuilder.tree,
+        metadata(QStringLiteral("D:\\"), 200, 100, 1, 1));
+    DiffSession diff;
+    QString error;
+    check(diff.open(oldPath, newPath, &error), "snapshots for unchanged-directory testing open");
+    const QVector<DiffNode> top = diff.children({}, {}, &error);
+    check(std::any_of(top.cbegin(), top.cend(), [](const DiffNode& node) {
+              return node.name == QStringLiteral("folder") && node.kind == DiffKind::Unchanged
+                  && node.hasChildren;
+          }), "an unchanged directory remains available as a tree parent");
+    const QVector<DiffNode> nested = diff.children(QStringLiteral("folder"), {}, &error);
+    check(error.isEmpty() && nested.size() == 2,
+          "the unchanged directory can be expanded to show its changed children");
+}
+
 void testDiffRejectsDifferentRoots()
 {
     QTemporaryDir dir(QDir::current().filePath(QStringLiteral("dv-history-roots-XXXXXX")));
@@ -265,6 +298,65 @@ void testDiffRejectsDifferentRoots()
     QString error;
     check(!diff.open(oldPath, newPath, &error), "different scan roots are rejected");
     check(!error.isEmpty(), "a root mismatch reports a useful error");
+}
+
+void testDiffAllowsDifferentDirectoriesOnSameDrive()
+{
+    QTemporaryDir dir(QDir::current().filePath(QStringLiteral("dv-history-volume-XXXXXX")));
+    check(dir.isValid(), "the same-drive comparison directory is usable");
+    if (!dir.isValid()) return;
+    SnapshotStore store(dir.path());
+    const QString oldPath = saveSnapshot(store, oldTree(), metadata(QStringLiteral("D:\\old"), 100, 1110, 4, 2));
+    const QString newPath = saveSnapshot(store, newTree(), metadata(QStringLiteral("d:\\new"), 200, 1260, 4, 2));
+    DiffSession diff;
+    QString error;
+    check(diff.open(oldPath, newPath, &error), "snapshots from different directories on one drive can be compared");
+    check(error.isEmpty(), "same-drive comparison has no root mismatch error");
+}
+
+void testPagedDiffUsesExternalResults()
+{
+    QTemporaryDir dir(QDir::current().filePath(QStringLiteral("dv-history-pages-XXXXXX")));
+    check(dir.isValid(), "the paged diff directory is usable");
+    if (!dir.isValid()) return;
+    SnapshotStore store(dir.path());
+    TreeBuilder oldBuilder;
+    TreeBuilder newBuilder;
+    const int oldRoot = oldBuilder.add(QStringLiteral("D:\\"), -1, 0, true);
+    const int newRoot = newBuilder.add(QStringLiteral("D:\\"), -1, 0, true);
+    constexpr int entryCount = 20000;
+    for (int index = 0; index < entryCount; ++index) {
+        const QString name = QStringLiteral("file-%1.bin").arg(index, 5, 10, QLatin1Char('0'));
+        oldBuilder.add(name, oldRoot, index, false);
+        newBuilder.add(name, newRoot, index + 1, false);
+    }
+    const QString oldPath = saveSnapshot(store, oldBuilder.tree,
+                                         metadata(QStringLiteral("D:\\"), 100, 0, entryCount, 0));
+    const QString newPath = saveSnapshot(store, newBuilder.tree,
+                                         metadata(QStringLiteral("D:\\"), 200, 0, entryCount, 0));
+    DiffSession diff;
+    QString error;
+    check(diff.open(oldPath, newPath, &error), "large snapshots open for paged comparison");
+    const DiffQuery changed {{DiffKind::Grew, DiffKind::Shrank, DiffKind::Added, DiffKind::Removed}};
+    const DiffPage first = diff.childrenPage({}, changed, 0, 200, &error);
+    check(error.isEmpty() && first.rows.size() == 200 && first.totalCount == entryCount,
+          "the first page contains only its requested rows and reports the full count");
+    check(first.grew == entryCount && first.removed == 0,
+          "paged comparison aggregates change kinds across all results");
+    const DiffPage last = diff.childrenPage({}, changed, entryCount - 25, 200, &error);
+    check(error.isEmpty() && last.rows.size() == 25 && last.totalCount == entryCount,
+          "the final page returns the remaining rows");
+    check(!last.rows.isEmpty() && last.rows.first().path == QStringLiteral("file-19975.bin"),
+          "paged comparison preserves deterministic sort order");
+    const DiffPage search = diff.searchPage(QStringLiteral("file-04"), changed, 0, 10, &error);
+    check(error.isEmpty() && search.totalCount == 1000 && search.rows.size() == 10,
+          "full-snapshot search returns an exact count and a bounded page");
+    check(!search.rows.isEmpty() && search.rows.first().path == QStringLiteral("file-04000.bin"),
+          "full-snapshot search pages results in deterministic order");
+    const DiffPage cancelled = diff.searchPage(QStringLiteral("file"), changed, 0, 10, &error,
+                                                [] { return true; });
+    check(cancelled.rows.isEmpty() && error == QStringLiteral("snapshot loading cancelled"),
+          "full-snapshot search stops when cancelled during streaming");
 }
 
 void testPendingDeleteQueue()
@@ -301,7 +393,10 @@ int main(int argc, char** argv)
     testSnapshotRoundTrip();
     testSnapshotListAndCorruption();
     testDiffClassifiesAndLoadsLazily();
+    testDiffKeepsUnchangedDirectoriesWithChangedChildren();
     testDiffRejectsDifferentRoots();
+    testDiffAllowsDifferentDirectoriesOnSameDrive();
+    testPagedDiffUsesExternalResults();
     testPendingDeleteQueue();
     if (g_failures == 0) {
         std::printf("history tests: PASS\n");
