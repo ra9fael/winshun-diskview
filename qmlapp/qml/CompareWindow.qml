@@ -22,6 +22,11 @@ Window {
     property string treeCurrent: ""
     property string pendingTreePath: ""
     property var treeCache: ({})
+    property double minimumDeltaBytes: 0
+    property double maximumDeltaBytes: -1
+    property string nameMatchPattern: ""
+    property string nameExcludePattern: ""
+    property string filterError: ""
 
     ListModel { id: treeRows }
 
@@ -30,7 +35,7 @@ Window {
     }
 
     function startComparison() {
-        runComparison(filterField.text, "", 0)
+        applyFilters()
     }
 
     function appendTreeRows(rows, parentPath, insertAt, totalCount) {
@@ -151,7 +156,35 @@ Window {
         currentDirectory = directory
         selectedRow = -1
         filterText = text
-        historyService.compare(text, directory, page)
+        historyService.compare(text, directory, page, minimumDeltaBytes, maximumDeltaBytes,
+                               nameMatchPattern, nameExcludePattern)
+    }
+
+    function applyFilters() {
+        try {
+            new RegExp(matchNameField.text)
+            new RegExp(excludeNameField.text)
+        } catch (error) {
+            filterError = qsTr("名称正则表达式无效")
+            return
+        }
+        const minimumMb = minimumSizeField.text.trim() ? Number(minimumSizeField.text) : 0
+        const maximumMb = maximumSizeField.text.trim() ? Number(maximumSizeField.text) : -1
+        if (!Number.isFinite(minimumMb) || !Number.isFinite(maximumMb)
+            || minimumMb < 0 || (maximumMb >= 0 && maximumMb < minimumMb)) {
+            filterError = qsTr("大小范围无效，最大值必须不小于最小值")
+            return
+        }
+        filterError = ""
+        filterText = filterField.text
+        minimumDeltaBytes = minimumMb * 1024 * 1024
+        maximumDeltaBytes = maximumMb < 0 ? -1 : maximumMb * 1024 * 1024
+        nameMatchPattern = matchNameField.text
+        nameExcludePattern = excludeNameField.text
+        treeRows.clear()
+        treeCache = ({})
+        pendingTreePath = ""
+        runComparison(filterField.text, "", 0)
     }
 
     Connections {
@@ -197,7 +230,8 @@ Window {
     }
 
     function expandSingleChangePath() {
-        if (filterText.length) return
+        if (filterText.length || minimumDeltaBytes > 0 || maximumDeltaBytes >= 0
+            || nameMatchPattern.length || nameExcludePattern.length) return
         const parentPath = historyService.diffDirectory
         const rows = treeCache[parentPath] || []
         const changedRows = rows.filter(row => !row.isMore && row.kind !== "unchanged")
@@ -345,25 +379,48 @@ Window {
                 Layout.preferredWidth: 240
                 placeholderText: qsTr("筛选当前目录")
                 text: root.filterText
-                onAccepted: {
-                    root.filterText = text
-                    root.selectedRow = -1
-                    root.treeRows.clear()
-                    root.treeCache = ({})
-                    root.pendingTreePath = ""
-                    root.runComparison(text, "", 0)
-                }
+                onAccepted: root.applyFilters()
+            }
+            TextField {
+                id: minimumSizeField
+                Layout.preferredWidth: 118
+                placeholderText: qsTr("最小变化 MB")
+                validator: DoubleValidator { bottom: 0 }
+                onAccepted: root.applyFilters()
+            }
+            TextField {
+                id: maximumSizeField
+                Layout.preferredWidth: 118
+                placeholderText: qsTr("最大变化 MB")
+                validator: DoubleValidator { bottom: 0 }
+                onAccepted: root.applyFilters()
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            TextField {
+                id: matchNameField
+                Layout.fillWidth: true
+                placeholderText: qsTr("名称匹配正则")
+                onAccepted: root.applyFilters()
+            }
+            TextField {
+                id: excludeNameField
+                Layout.fillWidth: true
+                placeholderText: qsTr("名称排除正则")
+                onAccepted: root.applyFilters()
+            }
+            ThemedButton {
+                text: qsTr("应用筛选")
+                enabled: !historyService.compareBusy
+                onClicked: root.applyFilters()
             }
             ThemedButton {
                 text: historyService.compareBusy ? qsTr("正在对比…") : qsTr("刷新结果")
                 enabled: !historyService.compareBusy && root.selectedBaseline.length > 0
                          && root.selectedCurrent.length > 0 && root.selectedBaseline !== root.selectedCurrent
                 onClicked: {
-                    root.filterText = filterField.text
-                    root.treeRows.clear()
-                    root.treeCache = ({})
-                    root.pendingTreePath = ""
-                    root.runComparison(filterField.text, "", 0)
+                    root.applyFilters()
                 }
             }
             ThemedButton {
@@ -371,6 +428,13 @@ Window {
                 visible: historyService.compareBusy
                 onClicked: historyService.cancelCompare()
             }
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: root.filterError.length > 0 || historyService.errorText.length > 0
+            text: root.filterError.length ? root.filterError : historyService.errorText
+            color: theme.error
+            elide: Text.ElideRight
         }
 
         RowLayout {

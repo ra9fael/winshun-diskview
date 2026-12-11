@@ -65,6 +65,8 @@ class ComparisonWorker : public QObject {
 public slots:
     void compare(const QString& baseline, const QString& current, const QString& filter,
                  const QString& parentPath, int page, int pageCount,
+                 qint64 minimumDelta, qint64 maximumDelta,
+                 const QString& nameMatch, const QString& nameExclude,
                  quint64 requestId, const std::shared_ptr<std::atomic_bool>& cancel)
     {
         if (m_baseline != baseline || m_current != current) {
@@ -84,6 +86,10 @@ public slots:
         DiffQuery query;
         query.text = filter;
         query.kinds = {DiffKind::Added, DiffKind::Removed, DiffKind::Grew, DiffKind::Shrank};
+        query.minimumDelta = minimumDelta;
+        query.maximumDelta = maximumDelta;
+        query.nameMatch = QRegularExpression(nameMatch);
+        query.nameExclude = QRegularExpression(nameExclude);
         DiffPage differences;
         int rowCount = 0;
         if (parentPath.isEmpty() && !filter.isEmpty()) {
@@ -361,7 +367,9 @@ void HistoryService::setCurrent(const QString& path)
     emit diffChanged();
 }
 
-bool HistoryService::compare(const QString& filter, const QString& parentPath, int page)
+bool HistoryService::compare(const QString& filter, const QString& parentPath, int page,
+                             qint64 minimumDelta, qint64 maximumDelta,
+                             const QString& nameMatch, const QString& nameExclude)
 {
     if (m_compareInFlight || m_baselinePath.isEmpty() || m_currentPath.isEmpty()) return false;
     m_diffRows.clear();
@@ -382,9 +390,10 @@ bool HistoryService::compare(const QString& filter, const QString& parentPath, i
     const quint64 requestId = ++m_compareRequestId;
     auto* worker = static_cast<ComparisonWorker*>(m_compareWorker);
     QMetaObject::invokeMethod(worker,
-        [worker, baseline, current, filter, parentPath, requestedPage, pageCount, requestId, cancel] {
+        [worker, baseline, current, filter, parentPath, requestedPage, pageCount,
+         minimumDelta, maximumDelta, nameMatch, nameExclude, requestId, cancel] {
             worker->compare(baseline, current, filter, parentPath, requestedPage, pageCount,
-                            requestId, cancel);
+                            minimumDelta, maximumDelta, nameMatch, nameExclude, requestId, cancel);
         }, Qt::QueuedConnection);
     emit diffChanged();
     return true;

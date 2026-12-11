@@ -12,6 +12,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QSqlDatabase>
 #include <QSqlQuery>
@@ -248,7 +249,25 @@ void testDiffClassifiesAndLoadsLazily()
     check(!filtered.isEmpty()
               && std::all_of(filtered.cbegin(), filtered.cend(), [](const DiffNode& node) {
                      return node.kind == DiffKind::Grew;
-                 }), "comparison filtering keeps only the requested change kind");
+                  }), "comparison filtering keeps only the requested change kind");
+
+    DiffQuery sizeAndName;
+    sizeAndName.kinds = {DiffKind::Added, DiffKind::Removed, DiffKind::Grew, DiffKind::Shrank};
+    sizeAndName.minimumDelta = 275;
+    sizeAndName.nameMatch = QRegularExpression(QStringLiteral("^(growing|shrinking)$"));
+    const DiffPage matchingPage = diff.childrenPage({}, sizeAndName, 0, 200, &error);
+    check(error.isEmpty() && matchingPage.totalCount == 2 && matchingPage.rows.size() == 2,
+          "size and name regular-expression filters apply before paging and totals");
+    sizeAndName.nameExclude = QRegularExpression(QStringLiteral("shrinking"));
+    const DiffPage excludingPage = diff.childrenPage({}, sizeAndName, 0, 200, &error);
+    check(error.isEmpty() && excludingPage.totalCount == 1
+              && std::any_of(excludingPage.rows.cbegin(), excludingPage.rows.cend(), [](const DiffNode& node) {
+                     return node.name == QStringLiteral("growing") && node.kind == DiffKind::Grew;
+                 }),
+          "name exclusion regular expressions filter the matching change count");
+    sizeAndName.nameMatch = QRegularExpression(QStringLiteral("["));
+    check(diff.childrenPage({}, sizeAndName, 0, 200, &error).rows.isEmpty() && !error.isEmpty(),
+          "an invalid name regular expression reports a comparison error");
 
     const QVector<DiffNode> searched = diff.search(QStringLiteral("added"), {}, &error);
     check(error.isEmpty() && searched.size() == 1 && searched.first().name == QStringLiteral("added.txt"),

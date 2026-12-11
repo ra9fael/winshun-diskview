@@ -24,6 +24,105 @@ const SnapshotEntry* findByName(const QVector<SnapshotEntry>& entries, const QSt
     return nullptr;
 }
 
+bool matchesFilters(const DiffNode& node, const DiffQuery& query)
+{
+    const quint64 magnitude = node.delta < 0
+        ? static_cast<quint64>(-(node.delta + 1)) + 1
+        : static_cast<quint64>(node.delta);
+    if (magnitude < static_cast<quint64>(std::max<qint64>(0, query.minimumDelta))) return false;
+    if (query.maximumDelta >= 0 && magnitude > static_cast<quint64>(query.maximumDelta)) return false;
+    if (!query.nameMatch.pattern().isEmpty() && !query.nameMatch.match(node.name).hasMatch()) return false;
+    if (!query.nameExclude.pattern().isEmpty() && query.nameExclude.match(node.name).hasMatch()) return false;
+    return true;
+}
+
+QString queryCacheKey(const DiffQuery& query)
+{
+    QStringList kindKeys;
+    for (DiffKind kind : query.kinds) kindKeys.append(QString::number(static_cast<int>(kind)));
+    kindKeys.sort();
+    return query.text.toCaseFolded() + QLatin1Char('\n') + kindKeys.join(',')
+        + QLatin1Char('\n') + QString::number(static_cast<int>(query.sort))
+        + QLatin1Char('\n') + QString::number(query.minimumDelta)
+        + QLatin1Char('\n') + QString::number(query.maximumDelta)
+        + QLatin1Char('\n') + query.nameMatch.pattern() + QLatin1Char('\n')
+        + query.nameExclude.pattern();
+}
+
+bool filterChangeRows(QSqlDatabase database, const DiffQuery& query, bool keepUnchanged,
+                      QString* error, const std::function<bool()>& cancelled = {})
+{
+    if (query.minimumDelta <= 0 && query.maximumDelta < 0
+        && query.nameMatch.pattern().isEmpty() && query.nameExclude.pattern().isEmpty())
+        return true;
+
+    if ((!query.nameMatch.pattern().isEmpty() && !query.nameMatch.isValid())
+        || (!query.nameExclude.pattern().isEmpty() && !query.nameExclude.isValid())) {
+        if (error) *error = QStringLiteral("invalid name regular expression");
+        return false;
+    }
+
+    QSqlQuery rows(database);
+    const QString select = QStringLiteral(
+        "SELECT path,name,dir,old_size,new_size,kind,old_mtime,new_mtime,children,sort_name FROM changes");
+    if (!rows.exec(select)) {
+        if (error) *error = rows.lastError().text();
+        return false;
+    }
+    QSqlQuery setup(database);
+    if (!setup.exec(QStringLiteral("DROP TABLE IF EXISTS filtered_changes"))
+        || !setup.exec(QStringLiteral("DROP TABLE IF EXISTS matched_changes"))
+        || !setup.exec(QStringLiteral("CREATE TABLE filtered_changes AS SELECT * FROM changes WHERE 0"))
+        || !setup.exec(QStringLiteral("CREATE TABLE matched_changes (path TEXT PRIMARY KEY)"))) {
+        if (error) *error = QStringLiteral("cannot prepare filtered comparison results");
+        return false;
+    }
+    QSqlQuery keep(database);
+    keep.prepare(QStringLiteral("INSERT INTO filtered_changes VALUES (?,?,?,?,?,?,?,?,?,?)"));
+    QSqlQuery matched(database);
+    matched.prepare(QStringLiteral("INSERT INTO matched_changes VALUES (?)"));
+    while (rows.next()) {
+        if (cancelled && cancelled()) {
+            if (error) *error = QStringLiteral("comparison cancelled");
+            return false;
+        }
+        const QString name = rows.value(1).toString();
+        const quint64 oldSize = rows.value(3).toULongLong();
+        const quint64 newSize = rows.value(4).toULongLong();
+        const qint64 delta = static_cast<qint64>(newSize) - static_cast<qint64>(oldSize);
+        const DiffKind kind = static_cast<DiffKind>(rows.value(5).toInt());
+        const DiffNode node {rows.value(0).toString(), name, rows.value(2).toBool(), oldSize,
+                             newSize, delta, kind};
+        const bool matches = matchesFilters(node, query);
+        const bool contextDirectory = keepUnchanged && rows.value(2).toBool()
+            && rows.value(8).toBool();
+        if (!matches && !contextDirectory) continue;
+        for (int column = 0; column < 10; ++column)
+            keep.bindValue(column, rows.value(column));
+        if (!keep.exec()) {
+            if (error) *error = keep.lastError().text();
+            return false;
+        }
+        keep.finish();
+        if (matches && kind != DiffKind::Unchanged) {
+            matched.bindValue(0, node.path);
+            if (!matched.exec()) {
+                if (error) *error = matched.lastError().text();
+                return false;
+            }
+            matched.finish();
+        }
+    }
+    rows.finish();
+    QSqlQuery replace(database);
+    if (!replace.exec(QStringLiteral("DROP TABLE changes"))
+        || !replace.exec(QStringLiteral("ALTER TABLE filtered_changes RENAME TO changes"))) {
+        if (error) *error = replace.lastError().text();
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 QString DiffSession::normalizeRoot(QString root)
@@ -133,7 +232,7 @@ bool DiffSession::matches(const DiffNode& node, const DiffQuery& query)
     if (!query.text.isEmpty()
         && !node.path.contains(query.text, Qt::CaseInsensitive)
         && !node.name.contains(query.text, Qt::CaseInsensitive)) return false;
-    return true;
+    return matchesFilters(node, query);
 }
 
 void DiffSession::sortNodes(QVector<DiffNode>& nodes, DiffSort sort)
@@ -263,12 +362,8 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
                                      : QStringLiteral("comparison is not open");
         return page;
     }
-    QStringList kindKeys;
-    for (DiffKind kind : query.kinds) kindKeys.append(QString::number(static_cast<int>(kind)));
-    kindKeys.sort();
     const QString cacheKey = normalizePath(parentPath).toCaseFolded() + QLatin1Char('\n')
-        + query.text.toCaseFolded() + QLatin1Char('\n') + kindKeys.join(',')
-        + QLatin1Char('\n') + QString::number(static_cast<int>(query.sort));
+        + queryCacheKey(query);
     const bool rebuild = m_pageCacheKey != cacheKey;
     if (rebuild) closePageWorkspace();
     if (!m_pageDatabase.isValid()) {
@@ -297,10 +392,11 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
         return page;
     };
     if (rebuild) {
-        const QStringList oldTables {
+    const QStringList oldTables {
             QStringLiteral("DROP TABLE IF EXISTS old_entries"),
             QStringLiteral("DROP TABLE IF EXISTS new_entries"),
             QStringLiteral("DROP TABLE IF EXISTS changes"),
+            QStringLiteral("DROP TABLE IF EXISTS matched_changes"),
         };
         for (const QString& statement : oldTables)
             if (!sql.exec(statement)) return fail(sql.lastError().text());
@@ -396,7 +492,7 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
         if (!changed.exec()) return fail(changed.lastError().text());
         changed.finish();
     }
-        if (!query.kinds.isEmpty()) {
+    if (!query.kinds.isEmpty()) {
         QStringList allowed;
         for (DiffKind kind : query.kinds) allowed.append(QString::number(static_cast<int>(kind)));
         if (!sql.exec(QStringLiteral(
@@ -404,13 +500,24 @@ DiffPage DiffSession::childrenPage(const QString& parentPath, const DiffQuery& q
                 .arg(allowed.join(','))))
             return fail(sql.lastError().text());
     }
+        if (!filterChangeRows(database, query, true, error, cancelled))
+            return fail(error ? *error : QStringLiteral("comparison filter failed"));
         if (!sql.exec(QStringLiteral("COMMIT"))) return fail(sql.lastError().text());
     }
 
+    const bool hasFilters = query.minimumDelta > 0 || query.maximumDelta >= 0
+        || !query.nameMatch.pattern().isEmpty() || !query.nameExclude.pattern().isEmpty();
     QSqlQuery counts(database);
-    if (!counts.exec(QStringLiteral(
-            "SELECT COUNT(*), SUM(kind<>4), SUM(kind=2), SUM(kind=3), SUM(kind=0), SUM(kind=1) FROM changes"))
-        || !counts.next()) return fail(counts.lastError().text());
+    const QString countQuery = hasFilters
+        ? QStringLiteral(
+            "SELECT COUNT(*),(SELECT COUNT(*) FROM matched_changes), "
+            "(SELECT COUNT(*) FROM changes c JOIN matched_changes m ON m.path=c.path WHERE c.kind=2), "
+            "(SELECT COUNT(*) FROM changes c JOIN matched_changes m ON m.path=c.path WHERE c.kind=3), "
+            "(SELECT COUNT(*) FROM changes c JOIN matched_changes m ON m.path=c.path WHERE c.kind=0), "
+            "(SELECT COUNT(*) FROM changes c JOIN matched_changes m ON m.path=c.path WHERE c.kind=1) FROM changes")
+        : QStringLiteral(
+            "SELECT COUNT(*), SUM(kind<>4), SUM(kind=2), SUM(kind=3), SUM(kind=0), SUM(kind=1) FROM changes");
+    if (!counts.exec(countQuery) || !counts.next()) return fail(counts.lastError().text());
     page.rowCount = counts.value(0).toLongLong();
     page.totalCount = counts.value(1).toLongLong();
     page.added = counts.value(2).toLongLong(); page.removed = counts.value(3).toLongLong();
@@ -450,6 +557,11 @@ DiffPage DiffSession::searchPage(const QString& text, const DiffQuery& query, qi
     if (!isOpen() || limit <= 0) {
         if (error) *error = isOpen() ? QStringLiteral("invalid page size")
                                      : QStringLiteral("comparison is not open");
+        return page;
+    }
+    if ((!query.nameMatch.pattern().isEmpty() && !query.nameMatch.isValid())
+        || (!query.nameExclude.pattern().isEmpty() && !query.nameExclude.isValid())) {
+        if (error) *error = QStringLiteral("invalid name regular expression");
         return page;
     }
     QTemporaryDir temporary;
@@ -563,6 +675,10 @@ DiffPage DiffSession::searchPage(const QString& text, const DiffQuery& query, qi
     if (!text.isEmpty()) add.addBindValue(text.toCaseFolded());
     if (!add.exec()) return fail(add.lastError().text());
     add.finish();
+    if (!filterChangeRows(database, query, false, error, cancelled)) {
+        sql.exec(QStringLiteral("ROLLBACK"));
+        return fail(error ? *error : QStringLiteral("comparison filter failed"));
+    }
     if (!sql.exec(QStringLiteral("COMMIT"))) return fail(sql.lastError().text());
     QSqlQuery counts(database);
     if (!counts.exec(QStringLiteral("SELECT COUNT(*),SUM(kind=2),SUM(kind=3),SUM(kind=0),SUM(kind=1) FROM changes")) || !counts.next())
@@ -628,6 +744,8 @@ QVector<DiffNode> DiffSession::search(const QString& text, const DiffQuery& quer
     QHash<QString, bool> oldPathsSet;
     oldPathsSet.reserve(oldEntries.size());
     QVector<DiffNode> result;
+    DiffQuery effectiveQuery = query;
+    effectiveQuery.text = text;
     for (const SnapshotEntry& oldEntry : oldEntries) {
         if (cancelled && cancelled()) {
             if (error) *error = QStringLiteral("comparison cancelled");
@@ -641,7 +759,7 @@ QVector<DiffNode> DiffSession::search(const QString& text, const DiffQuery& quer
         const SnapshotEntry* newEntry = newByPath.value(pathKey, nullptr);
         DiffNode node = makeNode(path, oldEntry.name, &oldEntry, newEntry);
         if (node.kind != DiffKind::Unchanged
-            && matches(node, DiffQuery {query.kinds, query.sort, text}))
+            && matches(node, effectiveQuery))
             result.append(std::move(node));
     }
     for (const SnapshotEntry& newEntry : newEntries) {
@@ -654,7 +772,7 @@ QVector<DiffNode> DiffSession::search(const QString& text, const DiffQuery& quer
         const QString path = newPaths.value(newIndex);
         if (oldPathsSet.contains(path.toCaseFolded())) continue;
         DiffNode node = makeNode(path, newEntry.name, nullptr, &newEntry);
-        if (matches(node, DiffQuery {query.kinds, query.sort, text})) result.append(std::move(node));
+        if (matches(node, effectiveQuery)) result.append(std::move(node));
     }
     sortNodes(result, query.sort);
     return result;

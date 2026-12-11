@@ -65,7 +65,9 @@ public:
     Q_INVOKABLE bool removeSnapshot(const QString& path);
     Q_INVOKABLE void setBaseline(const QString& path);
     Q_INVOKABLE void setCurrent(const QString& path);
-    Q_INVOKABLE bool compare(const QString& filter = {}, const QString& parentPath = {}, int page = 0);
+    Q_INVOKABLE bool compare(const QString& filter = {}, const QString& parentPath = {}, int page = 0,
+                             qint64 minimumDelta = 0, qint64 maximumDelta = -1,
+                             const QString& nameMatch = {}, const QString& nameExclude = {});
     Q_INVOKABLE void cancelCompare();
     Q_INVOKABLE bool addPendingDelete(const QString& path, bool isDirectory = false, quint64 size = 0);
     Q_INVOKABLE bool removePendingDelete(const QString& path);

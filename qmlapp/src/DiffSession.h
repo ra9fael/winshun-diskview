@@ -5,6 +5,7 @@
 #include <QVector>
 #include <QSqlDatabase>
 #include <QTemporaryDir>
+#include <QRegularExpression>
 
 #include <memory>
 #include <functional>
@@ -41,6 +42,10 @@ struct DiffQuery {
     QVector<DiffKind> kinds;
     DiffSort sort = DiffSort::DeltaDescending;
     QString text;
+    qint64 minimumDelta = 0;
+    qint64 maximumDelta = -1;
+    QRegularExpression nameMatch;
+    QRegularExpression nameExclude;
 };
 
 struct DiffPage {
