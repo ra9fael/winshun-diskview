@@ -192,7 +192,42 @@ Window {
                 root.updateCachedRow(parentPath, "childrenLoaded", true)
             }
             root.pendingTreePath = ""
+            root.expandSingleChangePath()
         }
+    }
+
+    function expandSingleChangePath() {
+        if (filterText.length) return
+        const parentPath = historyService.diffDirectory
+        const rows = treeCache[parentPath] || []
+        const changedRows = rows.filter(row => !row.isMore && row.kind !== "unchanged")
+        let row = null
+        if (historyService.diffTotalCount === 1) {
+            if (changedRows.length !== 1) return
+            row = changedRows[0]
+        } else if (historyService.diffTotalCount === 0 && changedRows.length === 0) {
+            if (rows.some(item => item.isMore)) return
+            const directories = rows.filter(item => !item.isMore && item.isDirectory && item.hasChildren)
+            if (directories.length !== 1) return
+            row = directories[0]
+        } else {
+            return
+        }
+        if (!row.isDirectory || !row.hasChildren || row.expanded
+            || row.kind === "added" || row.kind === "removed") return
+
+        let visibleIndex = -1
+        for (let index = 0; index < treeRows.count; ++index) {
+            if (treeRows.get(index).path === row.path) {
+                visibleIndex = index
+                break
+            }
+        }
+        if (visibleIndex < 0) return
+        treeRows.setProperty(visibleIndex, "expanded", true)
+        updateCachedRow(row.path, "expanded", true)
+        pendingTreePath = row.path
+        runComparison(filterText, row.path, 0)
     }
 
     onVisibleChanged: {
