@@ -3,7 +3,7 @@
   "manifest": 1,
   "id": "ra9fael.diskview.qml",
   "name": {"zh": "磁盘透视 · QML", "en": "Disk View · QML"},
-  "version": "0.3.23",
+  "version": "0.3.24",
   "minWinShun": "0.23.0",
   "description": {
     "zh": "QML 磁盘占用可视化：固定 NTFS 整盘可选管理员权限的 MFT 快扫，其他路径走常规遍历；树图或圆盘、同步文件列表、面包屑与历史导航、筛选排序，以及确认后的回收站与永久删除。跟随 WinShun 主题，输入查询不触发扫描。",

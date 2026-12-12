@@ -131,7 +131,6 @@ void testServiceResumes()
         snapshotProgressReported = snapshotProgressReported
             || (service.snapshotSaving() && service.snapshotProgress() > 0.0);
     });
-    service.saveFinishedSnapshot();
     if (service.snapshotPath().isEmpty() && service.snapshotError().isEmpty()) {
         QEventLoop snapshotLoop;
         QObject::connect(&service, &ScanService::snapshotSaved, &snapshotLoop,

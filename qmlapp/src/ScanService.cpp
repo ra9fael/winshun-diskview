@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QDateTime>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QVariantList>
 
 #include <limits>
@@ -447,6 +448,7 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
                         setState(QStringLiteral("done"));
                         m_finishedTree = treePtr;
                         emit finished();
+                        QTimer::singleShot(500, this, &ScanService::saveFinishedSnapshot);
                     },
                     Qt::QueuedConnection);
                 result = diskview::ScanResult {};

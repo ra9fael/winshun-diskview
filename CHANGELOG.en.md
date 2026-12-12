@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.24] - 2026-12-12
+
+### Fixed
+- Load the Qt SQL driver in the QML plugin so completed scans can save history snapshots.
+
 ## [0.3.23] - 2026-12-12
 
 ### Added

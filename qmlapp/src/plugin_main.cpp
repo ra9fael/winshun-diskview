@@ -16,6 +16,7 @@
 
 #include "winshun.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonDocument>
@@ -542,6 +543,7 @@ extern "C" __declspec(dllexport) int winshunDiskViewQmlMain(const wchar_t* appDi
         && QFileInfo::exists(selfDir + QStringLiteral("/Qt6Core.dll"));
     const QString qtDir = selfContained ? selfDir : hostDir;
     QCoreApplication::setLibraryPaths({qtDir});
+    QCoreApplication::addLibraryPath(QDir(qtDir).filePath(QStringLiteral("../plugins")));
     // Imports come from whatever this package carries first, then the host's
     // qml tree: a package may ship only the modules the host lacks.
     if (!selfDir.isEmpty() && QFileInfo::exists(selfDir + QStringLiteral("/qml")))
