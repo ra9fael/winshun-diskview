@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.23] - 2026-12-12
+
+### Added
+- Show scan results first, then save the snapshot in the background after the first frame; the status bar reports SQLite write progress.
+- Add an action to open the folder containing a scan snapshot.
+
+### Performance
+- Reuse the prepared statement for snapshot entries and create the parent index after writing them.
+
 ## [0.3.19] - 2026-12-01
 
 ### Added

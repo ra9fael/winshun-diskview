@@ -78,7 +78,8 @@ class SnapshotStore {
 public:
     explicit SnapshotStore(QString directory);
 
-    QString save(const FlatTree& tree, const SnapshotWriteInfo& info, QString* error = nullptr);
+    QString save(const FlatTree& tree, const SnapshotWriteInfo& info, QString* error = nullptr,
+                 const std::function<void(qint64, qint64)>& progress = {});
     bool load(const QString& path, FlatTree* tree, SnapshotInfo* info = nullptr,
               QString* error = nullptr, const std::function<bool()>& cancelled = {},
               qint64 maximumEntries = std::numeric_limits<qint64>::max(),

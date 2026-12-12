@@ -76,6 +76,13 @@ Dialog {
                             elide: Text.ElideMiddle
                         }
                         ToolButton {
+                            objectName: "openSnapshotFolder"
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("打开所在文件夹")
+                            contentItem: Glyph { iconName: "folder-open"; size: metrics.small; color: theme.textMuted }
+                            onClicked: appHost.revealInExplorer(modelData.path)
+                        }
+                        ToolButton {
                             enabled: !historyService.compareBusy
                             ToolTip.visible: hovered
                             ToolTip.text: qsTr("删除快照")

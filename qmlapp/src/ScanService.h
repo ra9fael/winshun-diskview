@@ -1,9 +1,11 @@
 #pragma once
 
 #include <QObject>
+#include <QThread>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
 #include <QtQml/qqmlregistration.h>
 
 #include <string>
@@ -56,6 +58,8 @@ class ScanService : public QObject {
     Q_PROPERTY(QString snapshotPath READ snapshotPath NOTIFY snapshotChanged)
     Q_PROPERTY(QString snapshotError READ snapshotError NOTIFY snapshotChanged)
     Q_PROPERTY(QString snapshotScannedAt READ snapshotScannedAt NOTIFY snapshotChanged)
+    Q_PROPERTY(bool snapshotSaving READ snapshotSaving NOTIFY snapshotChanged)
+    Q_PROPERTY(double snapshotProgress READ snapshotProgress NOTIFY snapshotChanged)
     // The directories the scan could not read, and the files whose size it
     // could not determine. A scan that reports them is still usable.
     Q_PROPERTY(int skippedDirs READ skippedDirs NOTIFY stateChanged)
@@ -94,6 +98,8 @@ public:
     QString snapshotPath() const { return m_snapshotPath; }
     QString snapshotError() const { return m_snapshotError; }
     QString snapshotScannedAt() const { return m_snapshotScannedAt; }
+    bool snapshotSaving() const { return m_snapshotSaving; }
+    double snapshotProgress() const { return m_snapshotProgress; }
     int skippedDirs() const { return m_skippedDirs; }
     int skippedLinks() const { return m_skippedLinks; }
     int unknownSizes() const { return m_unknownSizes; }
@@ -113,6 +119,7 @@ public:
     // Holds the scan still, and lets it go again.
     Q_INVOKABLE void pause();
     Q_INVOKABLE void resume();
+    void saveFinishedSnapshot();
     // Runs the last path again, with the settings as they are now.
     Q_INVOKABLE bool rescan();
     // Restores the newest completed snapshot for display without touching the
@@ -181,6 +188,12 @@ private:
     // whole tree per snapshot. On a multi-million-node scan that is gigabytes.
     std::atomic<bool> m_snapshotPending{false};
     std::shared_ptr<FlatTree> m_finishedTree;
+    std::shared_ptr<FlatTree> m_pendingSnapshotTree;
+    SnapshotWriteInfo m_pendingSnapshotInfo;
+    qint64 m_pendingSnapshotScannedAt = 0;
+    bool m_snapshotSaving = false;
+    double m_snapshotProgress = 0.0;
     std::thread m_thread;
+    QVector<QThread*> m_snapshotThreads;
     SnapshotStore m_snapshotStore;
 };

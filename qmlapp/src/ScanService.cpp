@@ -137,6 +137,10 @@ ScanService::~ScanService()
     if (m_thread.joinable()) {
         m_thread.join();
     }
+    for (QThread* thread : std::as_const(m_snapshotThreads)) {
+        thread->wait();
+        delete thread;
+    }
 }
 
 bool ScanService::loadLatestSnapshot(FlatTree* tree, SnapshotInfo* info, QString* error) const
@@ -202,6 +206,8 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
     m_snapshotPath.clear();
     m_snapshotError.clear();
     m_snapshotScannedAt.clear();
+    m_snapshotSaving = false;
+    m_snapshotProgress = 0.0;
     m_skippedDirs = 0;
     m_skippedLinks = 0;
     m_unknownSizes = 0;
@@ -374,11 +380,9 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
           // One buffer, handed to the GUI thread by pointer. Capturing the
           // FlatTree by value would copy a multi-million-node tree into the
           // queued event while the worker still owns it.
-           auto treePtr = std::make_shared<FlatTree>();
-           QString snapshotPath;
-           QString snapshotError;
-           const qint64 scannedAt = QDateTime::currentSecsSinceEpoch();
-           if (!scanFailed && !wasCancelled) {
+            auto treePtr = std::make_shared<FlatTree>();
+            const qint64 scannedAt = QDateTime::currentSecsSinceEpoch();
+            if (!scanFailed && !wasCancelled) {
               // The fast path already produced the model's arrays; only the
               // ordinary path still has a Node tree to flatten.
                if (fastDone) *treePtr = std::move(fastTree);
@@ -390,19 +394,71 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
                snapshotInfo.fileCount = files;
                snapshotInfo.dirCount = dirs;
                snapshotInfo.fastScan = fast;
-               for (const QVariant& issue : issues) {
-                   const QString skipped = issue.toMap().value(QStringLiteral("path")).toString();
-                   if (!skipped.isEmpty()) snapshotInfo.skippedPaths.append(skipped);
-               }
-               snapshotPath = m_snapshotStore.save(*treePtr, snapshotInfo, &snapshotError);
-          }
+                for (const QVariant& issue : issues) {
+                    const QString skipped = issue.toMap().value(QStringLiteral("path")).toString();
+                    if (!skipped.isEmpty()) snapshotInfo.skippedPaths.append(skipped);
+                }
+                auto snapshotTree = std::make_shared<FlatTree>(*treePtr);
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, treePtr, snapshotTree, snapshotInfo, scannedAt, scanFailed, error, root,
+                     files, dirs, elapsed, wasCancelled, workers, excluded, fast, fallbackText,
+                     skippedDirs, skippedLinks, unknownSizes, orphanRecords, issues] {
+                        m_running.store(false);
+                        m_scanWorkers = workers;
+                        m_excludedItems = excluded;
+                        m_fast = fast;
+                        m_fallbackReason = fallbackText;
+                        m_skippedDirs = skippedDirs;
+                        m_skippedLinks = skippedLinks;
+                        m_unknownSizes = unknownSizes;
+                        m_orphanRecords = orphanRecords;
+                        m_issues = issues;
+                        emit snapshotChanged();
+                        if (scanFailed) {
+                            m_errorText = error;
+                            m_statusText = error;
+                            setState(QStringLiteral("error"));
+                            emit failed(error);
+                            return;
+                        }
+                        m_rootPath = root;
+                        m_fileCount = files;
+                        m_dirCount = dirs;
+                        m_elapsedMs = elapsed;
+                        m_partial = false;
+                        m_pendingSnapshotTree = snapshotTree;
+                        m_pendingSnapshotInfo = snapshotInfo;
+                        m_pendingSnapshotScannedAt = scannedAt;
+                        m_snapshotSaving = false;
+                        m_snapshotProgress = 0.0;
+                        if (wasCancelled) {
+                            m_statusText = QStringLiteral("扫描已取消");
+                            setState(QStringLiteral("cancelled"));
+                            if (!treePtr->isEmpty()) emit partialTree(*treePtr);
+                            emit cancelled();
+                            return;
+                        }
+                        m_progress = 1.0;
+                        m_statusText = QStringLiteral("扫描完成 · %1 个文件 · %2 个目录 · %3 ms")
+                                           .arg(files)
+                                           .arg(dirs)
+                                           .arg(qint64(elapsed));
+                        setState(QStringLiteral("done"));
+                        m_finishedTree = treePtr;
+                        emit finished();
+                    },
+                    Qt::QueuedConnection);
+                result = diskview::ScanResult {};
+                return;
+           }
           // The scanner's own tree is no longer needed: dropping it here halves
           // the peak, which matters under the host's memory cap.
           result = diskview::ScanResult {};
           QMetaObject::invokeMethod(
               this,
-               [this, treePtr, snapshotPath, snapshotError, scannedAt, scanFailed, error, root, files, dirs, elapsed, wasCancelled, workers, excluded, fast,
-               fallbackText, skippedDirs, skippedLinks, unknownSizes, orphanRecords, issues] {
+                [this, treePtr, scanFailed, error, root, files, dirs, elapsed, wasCancelled, workers, excluded, fast,
+                fallbackText, skippedDirs, skippedLinks, unknownSizes, orphanRecords, issues] {
                   m_running.store(false);
                   m_scanWorkers = workers;
                   m_excludedItems = excluded;
@@ -413,12 +469,7 @@ bool ScanService::beginScan(const QString& path, bool startPaused)
                   m_unknownSizes = unknownSizes;
                   m_orphanRecords = orphanRecords;
                   m_issues = issues;
-                  m_snapshotPath = snapshotPath;
-                   m_snapshotError = snapshotError;
-                   m_snapshotScannedAt = snapshotPath.isEmpty() ? QString()
-                       : QDateTime::fromSecsSinceEpoch(scannedAt).toString(Qt::ISODate);
-                  emit snapshotChanged();
-                  if (!snapshotPath.isEmpty()) emit snapshotSaved(snapshotPath);
+                   emit snapshotChanged();
                   if (scanFailed) {
                       m_errorText = error;
                       m_statusText = error;
@@ -501,6 +552,53 @@ void ScanService::resume()
 {
     m_pause.store(false);
     emit stateChanged();
+}
+
+void ScanService::saveFinishedSnapshot()
+{
+    if (!m_pendingSnapshotTree) return;
+
+    const std::shared_ptr<FlatTree> tree = std::move(m_pendingSnapshotTree);
+    const SnapshotWriteInfo info = std::move(m_pendingSnapshotInfo);
+    const qint64 scannedAt = std::exchange(m_pendingSnapshotScannedAt, 0);
+    m_snapshotSaving = true;
+    m_snapshotProgress = 0.0;
+    emit snapshotChanged();
+    QThread* snapshotThread = QThread::create([this, tree, info, scannedAt] {
+        QString snapshotError;
+        const QString snapshotPath = m_snapshotStore.save(
+            *tree, info, &snapshotError,
+            [this](qint64 written, qint64 total) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, written, total] {
+                        m_snapshotProgress = total > 0
+                            ? static_cast<double>(written) / static_cast<double>(total)
+                            : 1.0;
+                        emit snapshotChanged();
+                    },
+                    Qt::QueuedConnection);
+            });
+        QMetaObject::invokeMethod(
+            this,
+            [this, snapshotPath, snapshotError, scannedAt] {
+                m_snapshotPath = snapshotPath;
+                m_snapshotError = snapshotError;
+                m_snapshotScannedAt = snapshotPath.isEmpty() ? QString()
+                    : QDateTime::fromSecsSinceEpoch(scannedAt).toString(Qt::ISODate);
+                m_snapshotSaving = false;
+                m_snapshotProgress = snapshotPath.isEmpty() ? 0.0 : 1.0;
+                emit snapshotChanged();
+                if (!snapshotPath.isEmpty()) emit snapshotSaved(snapshotPath);
+            },
+            Qt::QueuedConnection);
+    });
+    m_snapshotThreads.append(snapshotThread);
+    connect(snapshotThread, &QThread::finished, this, [this, snapshotThread] {
+        m_snapshotThreads.removeOne(snapshotThread);
+        snapshotThread->deleteLater();
+    });
+    snapshotThread->start();
 }
 
 bool ScanService::rescan()

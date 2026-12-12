@@ -340,7 +340,8 @@ QString SnapshotStore::rootLabel(const QString& root)
     return label.left(80);
 }
 
-QString SnapshotStore::save(const FlatTree& tree, const SnapshotWriteInfo& info, QString* error)
+QString SnapshotStore::save(const FlatTree& tree, const SnapshotWriteInfo& info, QString* error,
+                            const std::function<void(qint64, qint64)>& progress)
 {
     setError(error, {});
     if (!validTree(tree) || info.root.trimmed().isEmpty()) {
@@ -377,7 +378,6 @@ QString SnapshotStore::save(const FlatTree& tree, const SnapshotWriteInfo& info,
                                                "id INTEGER PRIMARY KEY, parent_id INTEGER, name TEXT NOT NULL, "
                                                "size INTEGER NOT NULL, is_dir INTEGER NOT NULL, "
                                                 "mtime INTEGER NOT NULL, attributes INTEGER NOT NULL)"), error);
-    ok = ok && execute(query, QStringLiteral("CREATE INDEX entries_parent_id ON entries(parent_id, id)"), error);
     ok = ok && execute(query, QStringLiteral("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"), error);
     if (ok && !database.transaction()) {
         setError(error, sqlError(database));
@@ -388,19 +388,24 @@ QString SnapshotStore::save(const FlatTree& tree, const SnapshotWriteInfo& info,
                                      "(id, parent_id, name, size, is_dir, mtime, attributes) "
                                      "VALUES (?, ?, ?, ?, ?, ?, ?)"));
         for (int i = 0; i < tree.names.size() && ok; ++i) {
-            query.addBindValue(i + 1);
-            query.addBindValue(tree.parents.at(i) < 0 ? QVariant() : QVariant(tree.parents.at(i) + 1));
-            query.addBindValue(tree.names.at(i));
-            query.addBindValue(tree.sizes.at(i));
-            query.addBindValue((tree.flags.at(i) & 1) != 0 ? 1 : 0);
-            query.addBindValue(tree.modified.at(i));
-            query.addBindValue(tree.attributes.at(i));
+            query.bindValue(0, i + 1);
+            query.bindValue(1, tree.parents.at(i) < 0 ? QVariant() : QVariant(tree.parents.at(i) + 1));
+            query.bindValue(2, tree.names.at(i));
+            query.bindValue(3, tree.sizes.at(i));
+            query.bindValue(4, (tree.flags.at(i) & 1) != 0 ? 1 : 0);
+            query.bindValue(5, tree.modified.at(i));
+            query.bindValue(6, tree.attributes.at(i));
             if (!query.exec()) {
                 setError(error, sqlError(query));
                 ok = false;
             }
-            query.finish();
+            if (progress && ((i + 1) % 10000 == 0 || i + 1 == tree.names.size())) {
+                progress(i + 1, tree.names.size());
+            }
         }
+    }
+    if (ok) {
+        ok = execute(query, QStringLiteral("CREATE INDEX entries_parent_id ON entries(parent_id, id)"), error);
     }
     if (ok) {
         query.prepare(QStringLiteral("INSERT INTO meta (key, value) VALUES (?, ?)"));

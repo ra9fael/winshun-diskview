@@ -105,8 +105,10 @@ void testServiceResumes()
     ScanService service;
     QEventLoop loop;
     bool finished = false;
+    bool snapshotPendingAtFinish = false;
     QObject::connect(&service, &ScanService::finished, &loop, [&] {
         finished = true;
+        snapshotPendingAtFinish = service.snapshotPath().isEmpty();
         loop.quit();
     });
     QTimer::singleShot(15000, &loop, &QEventLoop::quit);
@@ -120,9 +122,27 @@ void testServiceResumes()
     service.resume();
     loop.exec();
     check(finished, "the scan finishes after the resume");
+    check(snapshotPendingAtFinish, "the scan finishes before its snapshot is saved");
     check(service.state() == QStringLiteral("done"), "the service reports the finished scan");
     check(service.fileCount() == 3, "the result holds the three files");
     check(service.dirCount() == 3, "the result holds the three directories");
+    bool snapshotProgressReported = false;
+    QObject::connect(&service, &ScanService::snapshotChanged, &service, [&] {
+        snapshotProgressReported = snapshotProgressReported
+            || (service.snapshotSaving() && service.snapshotProgress() > 0.0);
+    });
+    service.saveFinishedSnapshot();
+    if (service.snapshotPath().isEmpty() && service.snapshotError().isEmpty()) {
+        QEventLoop snapshotLoop;
+        QObject::connect(&service, &ScanService::snapshotSaved, &snapshotLoop,
+                         &QEventLoop::quit);
+        QObject::connect(&service, &ScanService::snapshotChanged, &snapshotLoop, [&] {
+            if (!service.snapshotError().isEmpty()) snapshotLoop.quit();
+        });
+        QTimer::singleShot(15000, &snapshotLoop, &QEventLoop::quit);
+        snapshotLoop.exec();
+    }
+    check(snapshotProgressReported, "snapshot writes report progress");
     check(service.snapshotPath().endsWith(QStringLiteral(".db")),
           "the completed scan publishes a snapshot path");
     check(service.snapshotError().isEmpty(), "the completed scan saves without a snapshot error");

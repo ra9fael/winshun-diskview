@@ -361,6 +361,12 @@ bool QmlHost::load(QString* error)
                         model->loadFlat(std::move(*tree), false);
                     }
                 });
+                connect(m_scanService, &ScanService::finished, window, [this, window] {
+                    auto* scanService = m_scanService;
+                    connect(window, &QQuickWindow::frameSwapped, scanService, [scanService] {
+                        scanService->saveFinishedSnapshot();
+                    }, Qt::SingleShotConnection);
+                });
             }
             connect(m_scanService, &ScanService::snapshotSaved, this, [this] {
                 if (m_historyService) m_historyService->refresh();

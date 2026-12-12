@@ -2669,6 +2669,7 @@ ApplicationWindow {
                     text: diskModel.loadError.length ? diskModel.loadError
                            : window.snapshotRestorePending ? "正在加载该路径的历史…"
                            : window.snapshotRestoreNotice.length > 0 ? window.snapshotRestoreNotice
+                           : scanService.snapshotSaving ? "正在保存扫描快照 · " + Math.round(scanService.snapshotProgress * 100) + "%"
                            : scanService.snapshotError.length > 0 ? "扫描完成，但历史保存失败：" + scanService.snapshotError
                            : scanService.state === "error" ? "扫描失败：" + scanService.errorText
                           : scanService.state === "scanning" ? (scanService.paused ? "扫描已暂停 · 点「继续」让它接着扫"
